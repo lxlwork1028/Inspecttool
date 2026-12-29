@@ -1,2 +1,57 @@
-# Inspecttool
-机房设备巡检工具 InspectTool (Windows + Ubuntu 22.04 离线部署)
+# 机房设备巡检工具 (InspectTool)
+
+面向机房服务器、存储设备与交换机的本地化自动化巡检工具，支持 **Windows 离线机房环境** 运行（前端零外部 CDN 依赖），采用 **Python FastAPI + 简洁中文 Web 界面**，方便在反重力（Antigravity）中持续迭代功能与调整交互。
+
+## 目录结构
+
+```text
+d:\Inspecttool\
+├── app\
+│   ├── main.py                 # FastAPI 入口与静态页面托管
+│   ├── config.py               # 目录路径常量与路径安全校验
+│   ├── models.py               # 数据模型定义
+│   ├── api\                    # REST API 路由（客户/设备/扫描/指令集/巡检/日志/报告/设置）
+│   ├── services\               # 核心业务（扫描、资产采集、Excel、指令集、巡检、AI分析、Word报告）
+│   │   └── protocols\          # Redfish / IPMI(ipmitool+pyghmi) / SSH 协议适配
+│   └── static\                 # 离线中文 Web 前端 (index.html / styles.css / app.js)
+├── data\
+│   ├── _system\                # 客户索引与系统设置（settings.json 不纳入版本控制）
+│   ├── inspect\tools\          # 预设与自定义巡检指令集 (JSON)
+│   └── <客户名称>\
+│       ├── device_list.json    # 客户设备与资产数据
+│       └── report\<日期>\      # 生成的 Word (.docx) 报告、Markdown 摘要、分析 JSON
+├── log\
+│   └── <客户名称>\<日期>\<时间>\  # 每次巡检的原始结果 (.txt / .json) 与 manifest.json
+├── templates\
+│   ├── device_import_template.xlsx
+│   └── inspection_report_template.docx
+├── docs\log_formats.md         # 各类离线诊断包与日志格式脱敏规范
+├── tests\test_core.py          # 核心自动化测试
+├── start.bat                   # 一键启动并打开浏览器
+├── VERSION                     # 当前版本号
+└── CHANGELOG.md                # 持续迭代记录
+```
+
+## 快速启动
+
+1. 双击运行根目录下的 [start.bat](start.bat)（或执行下面命令）：
+   ```powershell
+   d:\Inspecttool\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+   ```
+2. 浏览器访问 `http://127.0.0.1:8080`。
+3. 首次体验可在「总览仪表盘」点击 **生成演示客户与模拟日志**，即可完整测试设备查看、日志预览、ZIP 打包与 Word 报告生成。
+
+## 关键说明
+
+- **IPMI 双后端**：本机未安装外部 `ipmitool.exe` 时自动使用内置纯 Python `pyghmi` 执行 IPMI 2.0 RMCP+ 指令；若已安装或指定了 `ipmitool.exe` 路径（可在「系统与模版设置」配置），将优先调用外部 `ipmitool`。
+- **AI 分析配置**：在「系统与模版设置」中可一键填入 DeepSeek / 通义千问 / 智谱 / 本地 Ollama / OpenAI 的 API Base URL 与模型名，填写 API Key 并测试连接。未启用或调用失败时，自动使用内置健康规则引擎生成报告。
+- **自定义 Word 报告模版**：可在「系统与模版设置」下载默认模版修改排版样式，再上传替换。保留 `{{report_title}}`、`{{customer_name}}`、`{{inspection_date}}`、`{{executive_summary}}` 等占位符及 `{{TABLE_DEVICE_LIST}}`、`{{CHARTS_OVERVIEW}}`、`{{TABLE_DEVICE_SUMMARY}}`、`{{TABLE_ANOMALIES}}`、`{{SECTION_RECOMMENDATIONS}}`、`{{SECTION_DEVICE_DETAILS}}` 区块标记即可自动填充。
+- **自定义巡检指令集**：可在 Web 页面「巡检指令集」克隆/编辑，或直接修改 `data/inspect/tools/*.json`。
+
+## 在反重力中持续迭代
+
+后续需要新增厂家指令、调整巡检报告格式、优化解析规则或修复 Bug 时，直接描述需求即可；建议每次改动后运行测试确认：
+
+```powershell
+d:\Inspecttool\.venv\Scripts\python.exe -m pytest -v
+```

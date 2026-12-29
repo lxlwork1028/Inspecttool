@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Local runtime secrets & logs
+data/_system/settings.json
+log/
+*.tmp
+
+# Customer operational data (keep structure only)
+data/*
+!data/.gitkeep
+!data/inspect/
+data/inspect/tools/*
+!data/inspect/tools/.gitkeep
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Bundled offline Python runtimes & Linux installer artifacts
+portable/runtime/
+linux/runtime/
+linux/wheels/
+linux/fonts/
+linux/debs/
+linux/*.tar.gz
+
+# Runtime state & logs
+*.log
+.inspecttool.pid
+.python312/
+.pylibs/
+.runtime_linux/
