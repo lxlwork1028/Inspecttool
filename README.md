@@ -27,19 +27,23 @@ d:\Inspecttool\
 │   └── inspection_report_template.docx
 ├── docs\log_formats.md         # 各类离线诊断包与日志格式脱敏规范
 ├── tests\test_core.py          # 核心自动化测试
-├── start.bat                   # 一键启动并打开浏览器
+├── windows\                    # Windows 一键环境初始化与绿色便携包构建脚本
+├── start.bat                   # 智能一键启动（便携 runtime → .venv → 自动调用 install.bat）
+├── install.bat                 # Windows 源码环境一键初始化入口
 ├── VERSION                     # 当前版本号
 └── CHANGELOG.md                # 持续迭代记录
 ```
 
 ## 快速启动
 
-1. 双击运行根目录下的 [start.bat](start.bat)（或执行下面命令）：
-   ```powershell
-   d:\Inspecttool\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8999
-   ```
-2. 浏览器访问 `http://127.0.0.1:8999`（首次登录需为内置管理员 `admin` 设置密码）。
-3. 首次体验可在「总览仪表盘」点击 **生成演示客户与模拟日志**，即可完整测试设备查看、日志预览、ZIP 打包与 Word 报告生成。
+- **Windows 零安装绿色版（推荐）**：前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载 `InspectTool-v0.3.0-windows-x64-portable.zip` → 解压 → 双击 [start.bat](start.bat)。
+- **Windows 源码一键启动**：克隆仓库后直接双击 [start.bat](start.bat)（首次缺失环境时会自动调用 [install.bat](install.bat) 初始化 `.venv` 并安装依赖，官方源失败自动切换清华镜像）。
+- **命令行启动**：
+  ```powershell
+  .\.venv\Scripts\python.exe launcher.py
+  ```
+- 浏览器访问 `http://127.0.0.1:8999`（首次登录需为内置管理员 `admin` 设置密码）。
+- 首次体验可在「总览仪表盘」点击 **生成演示客户与模拟日志**，即可完整测试设备查看、日志预览、ZIP 打包与 Word/Markdown 报告生成。
 
 ## 关键说明
 

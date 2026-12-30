@@ -29,13 +29,15 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Bundled offline Python runtimes & Linux installer artifacts
+# Bundled offline Python runtimes & Linux/Windows installer artifacts
 portable/runtime/
 linux/runtime/
 linux/wheels/
 linux/fonts/
 linux/debs/
 linux/*.tar.gz
+dist/
+.tools/
 
 # Runtime state & logs
 *.log

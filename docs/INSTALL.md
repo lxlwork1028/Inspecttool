@@ -19,46 +19,47 @@
 
 ## 2. Windows 部署（推荐方式）
 
-### 方式 A：源码部署（使用官方 Python 3.12）
+### 方式一：绿色免安装便携包（最推荐 · 离线机房零安装）
 
-1. **安装 Python 3.12**
-   - 下载 Windows 64 位安装包，安装时务必勾选 **Add python.exe to PATH**。
-   - 打开 PowerShell 验证：`python --version`
-2. **获取代码**
+内置独立 CPython 3.12 与全部依赖（`runtime\python\`），**无需安装 Python、无需配置环境变量、无需联网**：
+
+1. 前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载 **`InspectTool-v0.3.0-windows-x64-portable.zip`**。
+2. 完整解压到任意目录（例如 `D:\InspectTool`，建议路径不要过深）。
+3. 双击根目录 **`start.bat`**，等待数秒后浏览器会自动打开 `http://127.0.0.1:8999`。
+4. **后续升级**：停止旧服务 → 将新版本 zip 内文件解压覆盖原目录即可。便携包不包含 `data\`、`log\` 与 `.master.key`，客户资产、历史报告、账号和加密密钥都会完整保留。
+
+*(如需自行重新打包，可在已装好依赖的环境中运行 `python windows\build_bundle.py`，产物位于 `dist\` 目录。)*
+
+### 方式二：源码部署（一键自动配环境）
+
+适合开发者或需要直接跟进 `main` 分支的场景：
+
+1. **获取代码**
    ```powershell
    git clone https://github.com/lxlwork1028/Inspecttool.git D:\InspectTool
    cd D:\InspectTool
    ```
-   *(也可在 GitHub Releases 页面下载源码压缩包解压至目标目录。)*
-3. **创建虚拟环境并安装依赖**
-   > 根目录 `start.bat` 固定调用 `.venv\Scripts\python.exe`，虚拟环境名请保持 `.venv`。
-   ```powershell
-   python -m venv .venv
-   .\.venv\Scripts\python.exe -m pip install --upgrade pip
-   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-   ```
-4. **启动平台**
-   - 双击根目录 `start.bat`，或命令行运行：
-     ```powershell
-     .\.venv\Scripts\python.exe launcher.py
-     ```
-   - 服务就绪后自动打开浏览器访问 `http://127.0.0.1:8999`。
+2. **双击 `start.bat`（或单独运行 `install.bat`）**
+   - `start.bat` 启动优先级：`runtime\python\python.exe`（便携包）→ `.venv\Scripts\python.exe`（虚拟环境）→ 自动调用 `install.bat`。
+   - `install.bat`（底层调用 `windows\install_env.ps1`）会自动检测本机 `uv` 或 Python 3.11+；若均未安装，则自动下载便携版 `uv`（至 `.tools\uv\`）与 Python 3.12（至 `.python312\`），创建 `.venv` 并安装 `requirements.txt`（官方源失败时自动切换清华镜像重试）。
+3. 安装完成后自动拉起服务并打开浏览器访问 `http://127.0.0.1:8999`。
 
-### 方式 B：便携版 Python 部署（不污染系统环境，推荐多项目开发机）
-
-使用便携版 `uv` + 独立 Python 3.12（可统一放在 `devtools` 目录）：
+### 方式三：手动创建虚拟环境（离线/定制环境备用）
 
 ```powershell
-# 假设 uv.exe 位于 D:\devtools\uv\uv.exe
+# 官方 Python 3.12
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 或使用便携版 uv + 独立 Python 3.12（不污染系统环境）
 $env:UV_PYTHON_INSTALL_DIR = "D:\devtools\python"
 D:\devtools\uv\uv.exe python install 3.12
-
-cd D:\InspectTool
 D:\devtools\uv\uv.exe venv .venv --python "D:\devtools\python\cpython-3.12-windows-x86_64-none\python.exe" --seed
 D:\devtools\uv\uv.exe pip install --python .\.venv\Scripts\python.exe -r requirements.txt
 ```
 
-后续同样直接双击 `start.bat` 即可启动。
+完成后双击 `start.bat` 或运行 `.\.venv\Scripts\python.exe launcher.py`。
 
 ---
 
@@ -198,7 +199,9 @@ curl http://127.0.0.1:8999/api/settings/health
 
 ## 8. 常见问题排查
 
-1. **双击 `start.bat` 提示 `.venv\Scripts\python.exe` 不存在**：请先按第 2 节创建 `.venv` 并安装依赖。
+1. **双击 `start.bat` 启动失败或环境初始化失败**：
+   - 便携包请确认已**完整解压**（勿直接在压缩包预览窗口中双击），检查 `runtime\python\python.exe` 是否存在。
+   - 源码目录若自动下载 `uv` / Python 或依赖超时（常见于内网无外网环境），请改用 **方式一：Windows 绿色免安装便携包**，或检查本机代理设置。
 2. **忘记 `admin` 登录密码**：停止服务 → 备份并删除 `data/_system/users.json` → 重启服务后重新访问页面初始化 `admin` 密码。
 3. **迁移后设备密码显示为空 / 解密失败**：检查是否遗漏拷贝旧机器上的 `data/_system/.master.key`（或未设置相同的 `INSPECTTOOL_MASTER_KEY` 环境变量）。
 4. **Linux 下 Word 图表中文变方框**：确认已安装中文字体（`fonts-noto-cjk` 或将 `.ttf`/`.otf` 字体放到 `templates/fonts/`）后重新生成报告。
