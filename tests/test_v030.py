@@ -529,3 +529,53 @@ def test_storage_api_guardrails_pools_and_report_polish(isolated_env: Path, monk
     assert "StorageSecretPassword!" not in disk_txt and "enc:v1:" in disk_txt
     assert storage.list_devices("存储客户")[0]["api_password"] == "StorageSecretPassword!"
     assert st_dev["preferred_protocols"] == ["api", "ssh", "redfish"]
+
+
+def test_diag_fs_picker_and_sanitized_placeholder(isolated_env: Path):
+    from app.main import app
+
+    client = _make_admin_client()
+    # Unauthenticated request rejected
+    anon = TestClient(app)
+    assert anon.get("/api/diag/fs/list").status_code == 401
+
+    # Viewer lacks can_inspect permission
+    viewer = auth.create_user({
+        "username": "viewer_fs",
+        "password": "ViewerPass123",
+        "role": "viewer",
+        "allowed_customers": ["*"],
+        "can_inspect": False,
+    })
+    assert viewer["username"] == "viewer_fs"
+    vc = TestClient(app)
+    assert vc.post("/api/auth/login", json={"username": "viewer_fs", "password": "ViewerPass123"}).status_code == 200
+    assert vc.get("/api/diag/fs/list").status_code == 403
+
+    # Admin browses synthetic directory with filtering
+    sample = isolated_env / "diag_pick"
+    (sample / "sub_folder").mkdir(parents=True)
+    (sample / "alpha.sds").write_bytes(b"sds")
+    (sample / "beta_service-data.tgz").write_bytes(b"tgz")
+    (sample / "ignore.exe").write_bytes(b"exe")
+
+    r_sup = client.get("/api/diag/fs/list", params={"path": str(sample), "mode": "supported"})
+    assert r_sup.status_code == 200, r_sup.text
+    names_sup = [e["name"] for e in r_sup.json()["entries"]]
+    assert names_sup == ["sub_folder", "alpha.sds", "beta_service-data.tgz"]
+
+    r_dir = client.get("/api/diag/fs/list", params={"path": str(sample), "mode": "dir"})
+    assert [e["name"] for e in r_dir.json()["entries"]] == ["sub_folder"]
+
+    r_all = client.get("/api/diag/fs/list", params={"path": str(sample), "mode": "all"})
+    assert "ignore.exe" in [e["name"] for e in r_all.json()["entries"]]
+
+    r_q = client.get("/api/diag/fs/list", params={"path": str(sample), "q": "BETA"})
+    assert [e["name"] for e in r_q.json()["entries"]] == ["beta_service-data.tgz"]
+
+    assert client.get("/api/diag/fs/list", params={"path": str(sample / "not_exist")}).status_code == 404
+
+    # Frontend placeholder must not contain real customer names or real IPs
+    app_js = (Path(__file__).resolve().parent.parent / "app" / "static" / "app.js").read_text(encoding="utf-8")
+    for leaked in ("青岛欧科林格", "内农大", "172.24.125.111", "455 MB PowerStore"):
+        assert leaked not in app_js, f"Found un-sanitized sample string in app.js: {leaked}"

@@ -1540,6 +1540,200 @@ function renderLogs(root) {
 }
 
 // ---------- View 5.5: Diagnostic Bundles & Live Collection ----------
+function openDiagPathPickerModal(onApply) {
+  let curPath = state.lastDiagBrowsePath || "";
+  let curMode = "supported";
+  let curQuery = "";
+  let lastData = null;
+  const selected = new Set();
+
+  openModal(
+    "选择本地诊断文件或文件夹",
+    `
+      <div class="fs-picker">
+        <div class="fs-picker-chips" id="fsp-chips"></div>
+        <div class="fs-picker-bar">
+          <button type="button" class="btn btn-sm" id="fsp-up">上一级</button>
+          <input type="text" id="fsp-path-input" class="mono" placeholder="输入路径后回车跳转，留空显示盘符" />
+          <button type="button" class="btn btn-sm" id="fsp-go">跳转</button>
+          <select id="fsp-mode" class="select-sm" title="过滤显示类型">
+            <option value="supported" selected>支持格式</option>
+            <option value="dir">仅文件夹</option>
+            <option value="all">全部文件</option>
+          </select>
+          <input type="text" id="fsp-filter" placeholder="筛选名称..." style="width:140px" />
+        </div>
+        <div class="fs-picker-list-wrap">
+          <table class="fs-picker-table">
+            <thead>
+              <tr>
+                <th style="width:36px"></th>
+                <th>名称（点击文件夹进入，勾选文件或目录）</th>
+                <th style="width:96px;text-align:right">大小</th>
+                <th style="width:136px">修改时间</th>
+              </tr>
+            </thead>
+            <tbody id="fsp-tbody">
+              <tr><td colspan="4" class="muted" style="text-align:center;padding:24px">正在读取目录...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="fs-picker-foot-info">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm" id="fsp-sel-all">全选当前页</button>
+            <button type="button" class="btn btn-sm" id="fsp-sel-clear">清空勾选</button>
+            <button type="button" class="btn btn-sm" id="fsp-add-cur">勾选当前目录</button>
+          </div>
+          <span class="muted" id="fsp-status" style="font-size:12px">已勾选 0 项</span>
+        </div>
+      </div>
+    `,
+    [
+      { label: "取消" },
+      {
+        label: "添加到导入列表",
+        cls: "btn-primary",
+        onClick: () => {
+          const picked = [...selected];
+          if (!picked.length) return toast("请先勾选至少一个文件或文件夹", "warn");
+          closeModal();
+          if (onApply) onApply(picked);
+        },
+      },
+    ],
+    true
+  );
+
+  const chipsEl = document.getElementById("fsp-chips");
+  const pathInput = document.getElementById("fsp-path-input");
+  const upBtn = document.getElementById("fsp-up");
+  const goBtn = document.getElementById("fsp-go");
+  const modeSel = document.getElementById("fsp-mode");
+  const filterInput = document.getElementById("fsp-filter");
+  const tbody = document.getElementById("fsp-tbody");
+  const statusEl = document.getElementById("fsp-status");
+  const addCurBtn = document.getElementById("fsp-add-cur");
+
+  const updateStatus = () => {
+    const extra = lastData && lastData.truncated ? `（当前显示前 ${lastData.entries.length} / 共 ${lastData.total_count} 项）` : "";
+    statusEl.textContent = `已勾选 ${selected.size} 项${extra}`;
+  };
+
+  const renderRows = () => {
+    if (!lastData) return;
+    const entries = lastData.entries || [];
+    if (!entries.length) {
+      tbody.innerHTML = `<tr><td colspan="4" class="muted" style="text-align:center;padding:24px">当前目录下无匹配项</td></tr>`;
+      updateStatus();
+      return;
+    }
+    tbody.innerHTML = entries.map((item, idx) => {
+      const checked = selected.has(item.path) ? "checked" : "";
+      const icon = item.is_dir ? "📁" : "📄";
+      const sizeTxt = item.is_dir ? "文件夹" : fmtSize(item.size);
+      const nameHtml = item.is_dir
+        ? `<button type="button" class="fsp-dir-link" data-idx="${idx}">${icon} ${esc(item.name)}</button>`
+        : `<span class="fsp-file-label" data-idx="${idx}">${icon} ${esc(item.name)}</span>`;
+      return `
+        <tr>
+          <td><input type="checkbox" class="fsp-chk" data-idx="${idx}" ${checked} /></td>
+          <td class="fsp-name-cell">${nameHtml}</td>
+          <td style="text-align:right" class="muted mono">${esc(sizeTxt)}</td>
+          <td class="muted mono">${esc(item.mtime || "-")}</td>
+        </tr>`;
+    }).join("");
+
+    tbody.querySelectorAll(".fsp-chk").forEach(chk => {
+      chk.onchange = () => {
+        const item = entries[Number(chk.dataset.idx)];
+        if (!item) return;
+        if (chk.checked) selected.add(item.path);
+        else selected.delete(item.path);
+        updateStatus();
+      };
+    });
+    tbody.querySelectorAll(".fsp-dir-link").forEach(btn => {
+      btn.onclick = () => {
+        const item = entries[Number(btn.dataset.idx)];
+        if (item) loadDir(item.path);
+      };
+    });
+    tbody.querySelectorAll(".fsp-file-label").forEach(sp => {
+      sp.onclick = () => {
+        const item = entries[Number(sp.dataset.idx)];
+        if (!item) return;
+        const chk = tbody.querySelector(`.fsp-chk[data-idx="${sp.dataset.idx}"]`);
+        if (selected.has(item.path)) selected.delete(item.path);
+        else selected.add(item.path);
+        if (chk) chk.checked = selected.has(item.path);
+        updateStatus();
+      };
+    });
+    updateStatus();
+  };
+
+  const loadDir = async (targetPath) => {
+    tbody.innerHTML = `<tr><td colspan="4" class="muted" style="text-align:center;padding:24px">正在读取目录...</td></tr>`;
+    try {
+      const qs = new URLSearchParams({ path: targetPath || "", mode: curMode, q: curQuery });
+      const data = await api(`/api/diag/fs/list?${qs.toString()}`);
+      lastData = data;
+      curPath = data.current_path || "";
+      state.lastDiagBrowsePath = curPath;
+      pathInput.value = curPath;
+      upBtn.disabled = !curPath;
+      addCurBtn.disabled = !curPath;
+
+      const chipItems = [];
+      if (data.roots && data.roots.length > 1) {
+        chipItems.push({ label: "全部盘符", path: "" });
+      }
+      for (const s of (data.shortcuts || [])) chipItems.push({ label: s.name, path: s.path });
+      for (const r of (data.roots || [])) chipItems.push({ label: r.name, path: r.path });
+      chipsEl.innerHTML = chipItems.map((c, i) =>
+        `<button type="button" class="btn btn-sm btn-ghost fsp-chip ${curPath === c.path ? "active" : ""}" data-ci="${i}">${esc(c.label)}</button>`
+      ).join("");
+      chipsEl.querySelectorAll(".fsp-chip").forEach(btn => {
+        btn.onclick = () => loadDir(chipItems[Number(btn.dataset.ci)].path);
+      });
+      renderRows();
+    } catch (err) {
+      tbody.innerHTML = `<tr><td colspan="4" style="color:var(--danger);text-align:center;padding:24px">${esc(err.message)}</td></tr>`;
+    }
+  };
+
+  upBtn.onclick = () => {
+    if (!lastData) return;
+    loadDir(lastData.parent_path || "");
+  };
+  goBtn.onclick = () => loadDir(pathInput.value.trim());
+  pathInput.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); loadDir(pathInput.value.trim()); }
+  };
+  modeSel.onchange = () => { curMode = modeSel.value; loadDir(curPath); };
+  let filterTimer = null;
+  filterInput.oninput = () => {
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => { curQuery = filterInput.value.trim(); loadDir(curPath); }, 220);
+  };
+  document.getElementById("fsp-sel-all").onclick = () => {
+    for (const item of ((lastData && lastData.entries) || [])) selected.add(item.path);
+    renderRows();
+  };
+  document.getElementById("fsp-sel-clear").onclick = () => {
+    selected.clear();
+    renderRows();
+  };
+  addCurBtn.onclick = () => {
+    if (!curPath) return;
+    selected.add(curPath);
+    updateStatus();
+    toast("已勾选当前目录", "ok");
+  };
+
+  loadDir(curPath);
+}
+
 function renderDiag(root) {
   if (!state.currentCustomer) {
     setHeader("诊断日志与导入", "");
@@ -1579,10 +1773,13 @@ function renderDiag(root) {
           </div>
 
           <div style="display:flex;flex-direction:column;gap:8px">
-            <label style="font-size:12.5px;font-weight:600;color:var(--text-muted)">本地路径秒级导入（推荐：适合 455 MB PowerStore 大包或批量目录）</label>
-            <textarea id="diag-local-paths" rows="5" placeholder="每行填写一个本机文件或文件夹绝对路径，例如：&#10;D:\\项目资料\\青岛欧科林格\\powerstore_xxx_service-data.tgz&#10;D:\\项目资料\\内农大\\202612巡检原始信息\\53台带外\\172.24.125.111"></textarea>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <label style="font-size:12.5px;font-weight:600;color:var(--text-muted)">本地路径秒级导入（推荐：适合大体积诊断包或批量目录）</label>
+              <button type="button" class="btn btn-sm" id="diag-browse-btn">弹窗选择文件/目录</button>
+            </div>
+            <textarea id="diag-local-paths" rows="5" placeholder="每行填写一个本机文件或文件夹绝对路径，例如：&#10;D:\\巡检样本\\示例客户\\powerstore_service-data.tgz&#10;D:\\巡检样本\\示例客户\\202612巡检原始日志\\10.0.0.11"></textarea>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-              <span class="muted" style="font-size:11.5px">本地模式不会重复复制大压缩包到工程目录</span>
+              <span class="muted" style="font-size:11.5px">本地模式不会重复复制大压缩包到工程目录，可点击右上按钮多选</span>
               <button class="btn btn-teal" id="diag-local-btn">从本地路径导入分析</button>
             </div>
           </div>
@@ -1760,6 +1957,23 @@ function renderDiag(root) {
         upBtn.textContent = "上传并解析分析";
       }
     };
+
+    const browseBtn = document.getElementById("diag-browse-btn");
+    if (browseBtn) {
+      browseBtn.onclick = () => {
+        openDiagPathPickerModal((chosenPaths) => {
+          const ta = document.getElementById("diag-local-paths");
+          if (!ta || !chosenPaths.length) return;
+          const existing = ta.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          const merged = [...existing];
+          for (const p of chosenPaths) {
+            if (!merged.includes(p)) merged.push(p);
+          }
+          ta.value = merged.join("\n");
+          toast(`已添加 ${chosenPaths.length} 个本地路径`, "ok");
+        });
+      };
+    }
 
     document.getElementById("diag-local-btn").onclick = async (e) => {
       const paths = document.getElementById("diag-local-paths").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);

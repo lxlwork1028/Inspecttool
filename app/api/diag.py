@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import string
 import tempfile
 import uuid
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
 from app.logging_setup import safe_error_detail
@@ -87,6 +90,140 @@ async def import_diag_upload(
         raise HTTPException(status_code=500, detail=safe_error_detail("导入分析失败", exc))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_FS_SKIP_NAMES = {"$recycle.bin", "system volume information"}
+
+
+def _list_fs_roots() -> list[dict[str, str]]:
+    if os.name == "nt":
+        roots: list[dict[str, str]] = []
+        try:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            for idx, letter in enumerate(string.ascii_uppercase):
+                if mask & (1 << idx):
+                    p = f"{letter}:\\"
+                    roots.append({"name": p, "path": p})
+        except Exception:
+            for letter in string.ascii_uppercase:
+                p = f"{letter}:\\"
+                if Path(p).exists():
+                    roots.append({"name": p, "path": p})
+        return roots
+    return [{"name": "/", "path": "/"}]
+
+
+def _list_fs_shortcuts() -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    home = Path.home()
+    for label, cand in (("主目录", home), ("桌面", home / "Desktop"), ("下载", home / "Downloads")):
+        try:
+            if cand.is_dir():
+                items.append({"name": label, "path": str(cand)})
+        except OSError:
+            continue
+    return items
+
+
+@router.get("/api/diag/fs/list")
+def list_diag_local_fs(
+    request: Request,
+    path: str = Query("", max_length=1024),
+    mode: str = Query("supported", pattern="^(supported|all|dir)$"),
+    q: str = Query("", max_length=120),
+    limit: int = Query(500, ge=1, le=2000),
+):
+    auth.require_perm(request, "can_inspect")
+    roots = _list_fs_roots()
+    shortcuts = _list_fs_shortcuts()
+    raw_path = (path or "").strip()
+
+    if not raw_path and os.name == "nt":
+        entries = [
+            {"name": r["name"], "path": r["path"], "is_dir": True, "size": 0, "mtime": ""}
+            for r in roots
+        ]
+        return {
+            "current_path": "",
+            "parent_path": "",
+            "roots": roots,
+            "shortcuts": shortcuts,
+            "entries": entries,
+            "truncated": False,
+            "total_count": len(entries),
+        }
+
+    target = Path(raw_path).expanduser() if raw_path else Path.home()
+    try:
+        resolved = target.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无效路径：{exc}")
+    if not resolved.exists():
+        raise HTTPException(status_code=404, detail=f"路径不存在：{resolved}")
+    if not resolved.is_dir():
+        resolved = resolved.parent
+
+    parent_path = "" if resolved.parent == resolved else str(resolved.parent)
+    q_low = q.strip().lower()
+    allowed_exts = bundle_analyzer.ALLOWED_EXTENSIONS
+    dirs: list[dict] = []
+    files: list[dict] = []
+    try:
+        with os.scandir(resolved) as it:
+            for entry in it:
+                name = entry.name
+                if name.lower() in _FS_SKIP_NAMES:
+                    continue
+                if q_low and q_low not in name.lower():
+                    continue
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not is_dir:
+                    if mode == "dir":
+                        continue
+                    ext = Path(name).suffix.lower()
+                    if mode == "supported" and ext not in allowed_exts:
+                        continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                    size = 0 if is_dir else int(st.st_size)
+                    mtime = datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
+                except OSError:
+                    size = 0
+                    mtime = ""
+                item = {
+                    "name": name,
+                    "path": entry.path,
+                    "is_dir": is_dir,
+                    "size": size,
+                    "mtime": mtime,
+                }
+                if is_dir:
+                    dirs.append(item)
+                else:
+                    files.append(item)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=f"无权限访问目录：{resolved}")
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无法读取目录：{exc}")
+
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    combined = dirs + files
+    total = len(combined)
+    truncated = total > limit
+    return {
+        "current_path": str(resolved),
+        "parent_path": parent_path,
+        "roots": roots,
+        "shortcuts": shortcuts,
+        "entries": combined[:limit],
+        "truncated": truncated,
+        "total_count": total,
+    }
 
 
 @router.post("/api/diag/import-local")

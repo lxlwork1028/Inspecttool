@@ -949,3 +949,70 @@ body.dark .btn-polish {
   color: #c7d2fe;
   background: rgba(99, 102, 241, 0.2);
 }
+
+/* Local Path Picker Modal */
+.fs-picker { display: flex; flex-direction: column; gap: 10px; }
+.fs-picker-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fs-picker-chips .fsp-chip.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+.fs-picker-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fs-picker-bar #fsp-path-input {
+  flex: 1 1 260px;
+  min-width: 180px;
+  padding: 6px 9px;
+  font-size: 12.5px;
+}
+.fs-picker-list-wrap {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+  background: var(--surface);
+}
+.fs-picker-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.fs-picker-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  padding: 7px 10px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.fs-picker-table tbody td {
+  border-bottom: 1px solid var(--border);
+  padding: 6px 10px;
+  vertical-align: middle;
+}
+.fs-picker-table tbody tr:hover { background: var(--surface-2); }
+.fs-picker-table tbody tr:last-child td { border-bottom: 0; }
+.fsp-name-cell { word-break: break-all; }
+.fsp-dir-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--primary);
+  cursor: pointer;
+  text-align: left;
+}
+.fsp-dir-link:hover { text-decoration: underline; }
+.fsp-file-label { cursor: pointer; }
+.fs-picker-foot-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
