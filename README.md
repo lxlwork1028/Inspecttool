@@ -50,7 +50,7 @@ d:\Inspecttool\
 
 ## 作者与版权
 
-- 版本：`v0.3.0`（详见 [CHANGELOG.md](CHANGELOG.md) 与内置帮助 [docs/HELP.md](docs/HELP.md)）
+- 版本：`v0.3.0`（详见 [CHANGELOG.md](CHANGELOG.md)、安装手册 [docs/INSTALL.md](docs/INSTALL.md) 与内置帮助 [docs/HELP.md](docs/HELP.md)）
 - 作者：`lxlwork1028`
 - 版权：`© 2026 lxlwork1028. All Rights Reserved.`（仅供授权运维巡检使用）
 - 说明：本工具为单实例设计，请勿同时启动多个实例读写同一 `data/` 目录。

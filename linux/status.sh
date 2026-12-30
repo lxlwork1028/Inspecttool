@@ -3,7 +3,7 @@ set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="$DIR/.inspecttool.pid"
-PORT="${INSPECTTOOL_PORT:-8080}"
+PORT="${INSPECTTOOL_PORT:-8999}"
 
 if [ -f "$PID_FILE" ]; then
   PID="$(cat "$PID_FILE" 2>/dev/null || true)"

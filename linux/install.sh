@@ -7,16 +7,16 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
 INSTALL_IPMITOOL=0
-PORT="${INSPECTTOOL_PORT:-8080}"
+PORT="${INSPECTTOOL_PORT:-8999}"
 HOST="${INSPECTTOOL_HOST:-0.0.0.0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --install-ipmitool) INSTALL_IPMITOOL=1 ;;
-    --port) shift; PORT="${1:-8080}" ;;
+    --port) shift; PORT="${1:-8999}" ;;
     --host) shift; HOST="${1:-0.0.0.0}" ;;
     -h|--help)
-      echo "用法: bash install.sh [--host 0.0.0.0] [--port 8080] [--install-ipmitool]"
+      echo "用法: bash install.sh [--host 0.0.0.0] [--port 8999] [--install-ipmitool]"
       exit 0
       ;;
   esac
@@ -69,7 +69,7 @@ fi
 
 # Verify core imports & seed presets/templates
 "$PY" -c "
-import fastapi, uvicorn, pydantic, httpx, paramiko, pyghmi, openpyxl, docx, matplotlib
+import fastapi, uvicorn, pydantic, httpx, paramiko, pyghmi, openpyxl, docx, matplotlib, bcrypt, cryptography
 from app.config import ensure_base_dirs
 from app.services import tool_registry, excel_service, report_generator
 ensure_base_dirs()

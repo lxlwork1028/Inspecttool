@@ -1,0 +1,206 @@
+# 机房设备巡检工具（InspectTool）安装与部署手册
+
+> 适用版本：**v0.3.0** | 作者：`lxlwork1028` | © 2026 lxlwork1028. All Rights Reserved.
+
+---
+
+## 1. 环境要求与架构说明
+
+| 项目 | 要求 |
+| --- | --- |
+| **操作系统** | Windows 10/11 / Server 2016+（64 位），或 Linux（推荐 Ubuntu 22.04 LTS x86_64） |
+| **Python** | Python **3.12**（推荐），支持便携版 / `uv` / 官方安装包 |
+| **网络** | 安装依赖时需联网或使用离线 wheels 包；**运行阶段 100% 离线**（零外链/零 CDN） |
+| **默认端口** | `127.0.0.1:8999`（Windows）/ `0.0.0.0:8999`（Linux），支持在设置页或参数中修改 |
+| **可选外部工具** | `ipmitool`（未安装时自动使用内置纯 Python `pyghmi` 执行 IPMI 巡检） |
+| **运行模式** | **单实例设计**，请勿同时启动多个进程读写同一 `data/` 目录 |
+
+---
+
+## 2. Windows 部署（推荐方式）
+
+### 方式 A：源码部署（使用官方 Python 3.12）
+
+1. **安装 Python 3.12**
+   - 下载 Windows 64 位安装包，安装时务必勾选 **Add python.exe to PATH**。
+   - 打开 PowerShell 验证：`python --version`
+2. **获取代码**
+   ```powershell
+   git clone https://github.com/lxlwork1028/Inspecttool.git D:\InspectTool
+   cd D:\InspectTool
+   ```
+   *(也可在 GitHub Releases 页面下载源码压缩包解压至目标目录。)*
+3. **创建虚拟环境并安装依赖**
+   > 根目录 `start.bat` 固定调用 `.venv\Scripts\python.exe`，虚拟环境名请保持 `.venv`。
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install --upgrade pip
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+4. **启动平台**
+   - 双击根目录 `start.bat`，或命令行运行：
+     ```powershell
+     .\.venv\Scripts\python.exe launcher.py
+     ```
+   - 服务就绪后自动打开浏览器访问 `http://127.0.0.1:8999`。
+
+### 方式 B：便携版 Python 部署（不污染系统环境，推荐多项目开发机）
+
+使用便携版 `uv` + 独立 Python 3.12（可统一放在 `devtools` 目录）：
+
+```powershell
+# 假设 uv.exe 位于 D:\devtools\uv\uv.exe
+$env:UV_PYTHON_INSTALL_DIR = "D:\devtools\python"
+D:\devtools\uv\uv.exe python install 3.12
+
+cd D:\InspectTool
+D:\devtools\uv\uv.exe venv .venv --python "D:\devtools\python\cpython-3.12-windows-x86_64-none\python.exe" --seed
+D:\devtools\uv\uv.exe pip install --python .\.venv\Scripts\python.exe -r requirements.txt
+```
+
+后续同样直接双击 `start.bat` 即可启动。
+
+---
+
+## 3. Linux 部署（Ubuntu 22.04 LTS x86_64）
+
+### 方式 A：在线源码部署
+
+```bash
+sudo apt update && sudo apt install -y python3.12 python3.12-venv git ipmitool
+# 可选：安装中文字体，避免 Word 报告图表中文乱码
+sudo apt install -y fonts-noto-cjk
+
+sudo mkdir -p /opt/inspecttool
+sudo chown "$USER:$USER" /opt/inspecttool
+git clone https://github.com/lxlwork1028/Inspecttool.git /opt/inspecttool
+cd /opt/inspecttool
+
+python3.12 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+
+# 前台调试
+./.venv/bin/python launcher.py --host 0.0.0.0 --port 8999 --no-browser
+
+# 或使用 linux/start.sh 后台运行
+chmod +x linux/*.sh
+bash linux/start.sh --bg --host 0.0.0.0 --port 8999
+```
+
+### 方式 B：离线部署包安装（机房无外网环境）
+
+1. 上传离线安装包 `inspecttool-ubuntu2204-offline-*.tar.gz` 至服务器并解压：
+   ```bash
+   sudo mkdir -p /opt/inspecttool
+   sudo chown "$USER:$USER" /opt/inspecttool
+   tar -xzf inspecttool-ubuntu2204-offline-*.tar.gz -C /opt/inspecttool --strip-components=1
+   cd /opt/inspecttool
+   ```
+2. 执行一键离线安装（自动解压独立 Python 3.12、安装离线 wheels、部署中文字体、校验依赖并生成 `inspecttool.service`）：
+   ```bash
+   bash install.sh --host 0.0.0.0 --port 8999
+   # 如包内附带了 debs/ipmitool*.deb 且需要原生 ipmitool，可附加 --install-ipmitool（需 root）
+   ```
+3. 启停与状态检查：
+   ```bash
+   bash start.sh --bg      # 后台常驻启动
+   bash status.sh          # 查看进程与健康检查
+   bash stop.sh            # 停止服务
+   ```
+4. 防火墙放行（如启用 `ufw`）：
+   ```bash
+   sudo ufw allow 8999/tcp
+   ```
+5. 配置 `systemd` 开机自启（推荐）：
+   ```bash
+   sudo cp /opt/inspecttool/inspecttool.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now inspecttool
+   sudo systemctl status inspecttool
+   ```
+
+---
+
+## 4. 首次登录与初始化
+
+1. 浏览器访问 `http://127.0.0.1:8999`（或 `http://<服务器IP>:8999`）。
+2. 首次启动会自动弹出 **初始化管理员** 界面，请为内置账号 `admin` 设置登录密码（至少 6 位）。
+3. 登录后建议立即在 **「用户与权限」** 页签按需创建子账号（`operator` 巡检操作员 / `viewer` 只读访客），并为每个账号勾选允许访问的客户范围及操作权限（如仅巡检、不允许删除）。
+
+---
+
+## 5. 端口修改与环境变量
+
+### 5.1 界面修改（推荐）
+进入 **「系统与模版设置」** → 修改 **监听地址 (`listen_host`)** 与 **监听端口 (`listen_port`，默认 `8999`)** → 点击「保存所有设置」→ **重启服务**生效。
+
+### 5.2 命令行与环境变量（优先级高于配置文件）
+
+| 参数 / 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `--host` / `INSPECTTOOL_HOST` | 监听地址（本机用 `127.0.0.1`，服务器远程访问用 `0.0.0.0`） | `127.0.0.1`（Linux 脚本为 `0.0.0.0`） |
+| `--port` / `INSPECTTOOL_PORT` | 监听端口 | `8999` |
+| `--no-browser` / `INSPECTTOOL_NO_BROWSER=1` | 禁止启动后自动打开浏览器 | Windows 关闭 / Linux 开启 |
+| `INSPECTTOOL_MASTER_KEY` | 设备密码与 AI API Key 的 Fernet 主密钥（强烈建议生产环境设置） | 未设时自动生成 `data/_system/.master.key` |
+
+*(注：Windows 双击 `start.bat` 未显式传 `--port` 时，若 `8999` 被占用会自动顺延 `9000..9019` 并在控制台打印实际地址。)*
+
+### 5.3 Linux systemd 注入主密钥示例
+在 `/etc/systemd/system/inspecttool.service` 的 `[Service]` 段添加：
+```ini
+Environment=INSPECTTOOL_MASTER_KEY=<替换为你保存的强随机字符串或合法 Fernet 密钥>
+```
+执行 `sudo systemctl daemon-reload && sudo systemctl restart inspecttool` 生效。
+
+---
+
+## 6. 数据目录、备份与升级迁移
+
+### 6.1 目录清单
+- `data/_system/settings.json`：系统设置（端口、AI 配置、API Key 密文）
+- `data/_system/users.json`：用户账号、角色与 `bcrypt` 密码哈希
+- `data/_system/.master.key`：自动生成的本地 Fernet 主密钥（**如未设 `INSPECTTOOL_MASTER_KEY`，备份与迁移必带**）
+- `data/inspect/tools/`：预设与自定义巡检指令集 JSON
+- `data/<客户名称>/device_list.json`：客户设备清单（密码以 `enc:v1:` 加密保存）
+- `data/<客户名称>/report/<日期>/`：生成的 Word (`.docx`)、Markdown (`.md`) 与分析 JSON 报告
+- `log/<客户名称>/<日期>/<时间>/`：每次巡检的原始输出与 `manifest.json`
+- `log/_app/inspecttool.log`：程序运行与错误排查日志（5 MB 自动轮转，保留 3 份）
+
+> 以上 `data/`、`log/`、`.master.key`、`users.json`、`settings.json`、`*.bak` 均已列入 `.gitignore`，不会随 Git 同步或泄露。
+
+### 6.2 旧版本升级（v0.2.x → v0.3.0）
+1. **停止旧服务**并备份整个 `data/` 目录。
+2. 更新代码并重新执行 `pip install -r requirements.txt`（v0.3.0 使用了 `bcrypt` 与 `cryptography`，通常随 `paramiko` 已安装）。
+3. 重启服务：
+   - 原有明文保存的设备密码与 AI API Key **会自动兼容读取**，并在下次保存时自动升级为 `enc:v1:` 密文。
+   - 默认端口已改为 **`8999`**（如原脚本写死 `8080` 请同步调整）。
+   - 首次打开界面需为内置 `admin` 设置登录密码。
+
+---
+
+## 7. 安装自检与测试
+
+```powershell
+# Windows
+.\.venv\Scripts\python.exe -m pytest -v
+
+# Linux
+./.venv/bin/python -m pytest -v
+```
+
+健康检查接口：
+```bash
+curl http://127.0.0.1:8999/api/settings/health
+# 预期返回: {"status":"ok","version":"0.3.0","author":"lxlwork1028"}
+```
+
+---
+
+## 8. 常见问题排查
+
+1. **双击 `start.bat` 提示 `.venv\Scripts\python.exe` 不存在**：请先按第 2 节创建 `.venv` 并安装依赖。
+2. **忘记 `admin` 登录密码**：停止服务 → 备份并删除 `data/_system/users.json` → 重启服务后重新访问页面初始化 `admin` 密码。
+3. **迁移后设备密码显示为空 / 解密失败**：检查是否遗漏拷贝旧机器上的 `data/_system/.master.key`（或未设置相同的 `INSPECTTOOL_MASTER_KEY` 环境变量）。
+4. **Linux 下 Word 图表中文变方框**：确认已安装中文字体（`fonts-noto-cjk` 或将 `.ttf`/`.otf` 字体放到 `templates/fonts/`）后重新生成报告。
+5. **配置文件 JSON 损坏无法启动**：系统会自动将损坏文件隔离为 `*.corrupt.<时间戳>.bak` 并尝试从 `.bak` 恢复；详情查看 `log/_app/inspecttool.log`。
+6. **端口访问不通**：检查是否将 `listen_host` 设为 `0.0.0.0`（默认 `127.0.0.1` 仅限本机访问），并核查防火墙是否放行对应端口。
