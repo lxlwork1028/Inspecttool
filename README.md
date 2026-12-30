@@ -59,10 +59,4 @@ d:\Inspecttool\
 - 版权：`© 2026 lxlwork1028. All Rights Reserved.`（仅供授权运维巡检使用）
 - 说明：本工具为单实例设计，请勿同时启动多个实例读写同一 `data/` 目录。
 
-## 在反重力中持续迭代
 
-后续需要新增厂家指令、调整巡检报告格式、优化解析规则或修复 Bug 时，直接描述需求即可；建议每次改动后运行测试确认：
-
-```powershell
-d:\Inspecttool\.venv\Scripts\python.exe -m pytest -v
-```
