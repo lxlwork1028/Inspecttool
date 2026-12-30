@@ -8,6 +8,10 @@ venv/
 
 # Local runtime secrets & logs
 data/_system/settings.json
+data/_system/users.json
+data/_system/.master.key
+data/_system/.instance.lock
+*.bak
 log/
 *.tmp
 

@@ -9,15 +9,18 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.api import customers, devices, diag, inspections, reports, settings, templates_api, tools
+from app.api import auth_api, customers, devices, diag, inspections, reports, settings, templates_api, tools
 from app.config import EXCEL_TEMPLATE_FILE, STATIC_DIR, WORD_TEMPLATE_FILE, ensure_base_dirs
-from app.services import excel_service, report_generator, storage, tool_registry
+from app.logging_setup import setup_logging
+from app.services import auth, excel_service, report_generator, storage, tool_registry
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     ensure_base_dirs()
+    setup_logging()
     storage.load_settings()
+    auth.ensure_users_initialized()
     tool_registry.ensure_default_presets(overwrite=False)
     if not EXCEL_TEMPLATE_FILE.exists():
         excel_service.generate_device_template(EXCEL_TEMPLATE_FILE)
@@ -33,6 +36,7 @@ app = FastAPI(
 )
 
 # Register API routers
+app.include_router(auth_api.router)
 app.include_router(settings.router)
 app.include_router(customers.router)
 app.include_router(devices.router)

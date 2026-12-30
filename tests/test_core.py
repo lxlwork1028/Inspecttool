@@ -13,11 +13,13 @@ from fastapi.testclient import TestClient
 from app import config
 from app.services import (
     analyzer,
+    auth,
     demo_data,
     excel_service,
     inspector,
     report_generator,
     scanner,
+    security,
     storage,
     tool_registry,
 )
@@ -48,16 +50,35 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             monkeypatch.setattr(mod, "CUSTOMERS_FILE", sys_dir / "customers.json")
         if hasattr(mod, "SETTINGS_FILE"):
             monkeypatch.setattr(mod, "SETTINGS_FILE", sys_dir / "settings.json")
+        if hasattr(mod, "USERS_FILE"):
+            monkeypatch.setattr(mod, "USERS_FILE", sys_dir / "users.json")
+        if hasattr(mod, "MASTER_KEY_FILE"):
+            monkeypatch.setattr(mod, "MASTER_KEY_FILE", sys_dir / ".master.key")
+        if hasattr(mod, "INSTANCE_LOCK_FILE"):
+            monkeypatch.setattr(mod, "INSTANCE_LOCK_FILE", sys_dir / ".instance.lock")
         if hasattr(mod, "EXCEL_TEMPLATE_FILE"):
             monkeypatch.setattr(mod, "EXCEL_TEMPLATE_FILE", tpl_dir / "device_import_template.xlsx")
         if hasattr(mod, "WORD_TEMPLATE_FILE"):
             monkeypatch.setattr(mod, "WORD_TEMPLATE_FILE", tpl_dir / "inspection_report_template.docx")
 
+    security.reset_key_cache()
+    auth.reset_sessions()
     config.ensure_base_dirs()
+    auth.ensure_users_initialized()
     tool_registry.ensure_default_presets(overwrite=True)
     excel_service.generate_device_template()
     report_generator.generate_word_template()
     return tmp_path
+
+
+def _auth_client() -> TestClient:
+    """Create a TestClient initialized with admin password and logged in."""
+    from app.main import app
+
+    client = TestClient(app)
+    r = client.post("/api/auth/setup", json={"password": "AdminTestPassword123!"})
+    assert r.status_code == 200, r.text
+    return client
 
 
 def test_path_sanitization():
@@ -140,11 +161,18 @@ def test_presets_and_matching(isolated_env: Path):
     matched_vx = tool_registry.match_tools_for_device(vx)
     assert matched_vx and matched_vx[0]["id"] == "virt_dell_vxrail"
 
-    # Protocol priority: servers prefer redfish; storage & switches prefer ssh even when all checkboxes are passed
+    # Protocol priority: servers prefer redfish; storage prefers api (REST API -> ssh -> redfish); switches prefer ssh
     from app.models import default_protocols_for_type
     assert default_protocols_for_type("server")[0] == "redfish"
-    assert default_protocols_for_type("storage")[0] == "ssh"
+    assert default_protocols_for_type("storage") == ["api", "ssh", "redfish"]
     assert default_protocols_for_type("switch")[0] == "ssh"
+    sto_api = {
+        "device_type": "storage", "vendor": "Dell",
+        "preferred_protocols": ["api", "ssh", "redfish"],
+        "api_user": "admin", "ssh_user": "admin", "redfish_user": "admin",
+    }
+    matched_sto_api = tool_registry.match_tools_for_device(sto_api, allowed_protocols=["api", "redfish", "ipmi", "ssh"])
+    assert matched_sto_api and matched_sto_api[0]["protocol"] == "api"
     sto = {
         "device_type": "storage", "vendor": "华为/超聚变",
         "preferred_protocols": ["ssh", "redfish"],
@@ -236,8 +264,8 @@ def test_bundle_parsers_and_diag_api(isolated_env: Path):
     enc_path = bdir / "locked_dump.sds"
     enc_path.write_bytes(b"\x00\x01\x02\x03ENCRYPTED_BLOB" * 20)
 
-    # Call import-local API
-    client = TestClient(app)
+    # Call import-local API (authenticated)
+    client = _auth_client()
     resp = client.post("/api/diag/import-local", json={
         "customer_name": "诊断测试客户",
         "paths": [str(bdir)],
@@ -298,17 +326,23 @@ def test_demo_seed_analyze_word_and_zip(isolated_env: Path):
     assert "演示银行" in full_text
     assert "{{" not in full_text  # All placeholders should be replaced cleanly
     # Verify Chapter 1 includes the device list table with required columns and no AI-flavored wording
-    for required in ("1.1 本次巡检设备列表", "设备名称", "类型", "型号", "序列号", "是否健康", "PowerEdge R750", "DL98K23"):
+    # Verify new restrained 7-chapter report spec (srv_inspect_tool convention)
+    for required in ("1. 巡检概况", "2. 设备清单", "设备名称", "类型", "型号", "序列号", "状态", "PowerEdge R750", "DL98K23"):
         assert required in full_text, f"缺少字段: {required}"
-    for forbidden in ("分析引擎", "AI 综合诊断", "AI 模型", "规则引擎", "自动化巡检", "Redfish 状态"):
+    for forbidden in ("分析引擎", "AI 综合诊断", "AI 模型", "规则引擎", "自动化巡检", "Redfish 状态", "生成时间："):
         assert forbidden not in full_text, f"报告中不应出现: {forbidden}"
+    assert "说明：通过=正常" not in full_text
+    assert "单台原始数据归档于" not in full_text
     assert len(doc.tables) >= 5
 
-    # Also verify Markdown report removes AI engine metadata and includes device list
+    # Also verify Markdown report matches 7-chapter layout & retains archive note + legend
     md_path = analyzer.resolve_report_file("演示银行", report["md_file"])
     md_text = md_path.read_text(encoding="utf-8")
     assert "分析引擎" not in md_text
-    assert "| 序号 | 设备名称 | 管理 IP | 类型 | 型号 | 序列号 | 健康状态 |" in md_text
+    assert "| 序号 | 设备名称 | 管理 IP | 类型 | 型号 | 序列号 | 状态 |" in md_text
+    assert "## 1. 巡检概况" in md_text
+    assert "## 6. 巡检项状态矩阵" in md_text
+    assert "单台原始数据归档于" in md_text
 
     # Batch ZIP export
     fname, zbytes = inspector.build_logs_zip("演示银行", [f"{info['date_str']}/{info['time_str']}"])
@@ -356,16 +390,18 @@ def test_ai_guardrail_and_fallback(isolated_env: Path, monkeypatch: pytest.Monke
 
 
 def test_fastapi_endpoints_smoke(isolated_env: Path):
-    from app.main import app
-
-    client = TestClient(app)
+    client = _auth_client()
     r = client.get("/api/settings/health")
     assert r.status_code == 200 and r.json()["status"] == "ok"
 
-    # Settings API key masking & preservation
+    # Settings API key masking & preservation + default port 8999
+    r_get = client.get("/api/settings")
+    assert r_get.status_code == 200 and r_get.json()["settings"]["listen_port"] == 8999
     r_put = client.put("/api/settings", json={
         "ai": {"enabled": False, "base_url": "https://api.deepseek.com/v1", "api_key": "sk-test-secret-9999", "model": "deepseek-chat"},
         "ipmitool_path": "",
+        "listen_host": "127.0.0.1",
+        "listen_port": 9001,
         "default_inspector_name": "王工",
         "default_concurrency": 5,
         "default_timeout": 25,
@@ -377,6 +413,10 @@ def test_fastapi_endpoints_smoke(isolated_env: Path):
     assert ai_cfg["has_api_key"] is True
     assert ai_cfg["api_key"] == ""
     assert "secret-9999" not in ai_cfg["api_key_masked"]
+    # Verify API key is encrypted on disk
+    disk_settings = config.SETTINGS_FILE.read_text(encoding="utf-8")
+    assert "sk-test-secret-9999" not in disk_settings
+    assert "enc:v1:" in disk_settings
 
     # Seed demo via API -> analyze -> download docx & excel template
     assert client.post("/api/customers/demo/seed").status_code == 200
@@ -412,7 +452,7 @@ def test_portable_kit_roundtrip(isolated_env: Path):
     import tarfile
     from app.main import app
 
-    client = TestClient(app)
+    client = _auth_client()
     storage.create_customer("离岸客户A")
     storage.batch_add_or_upsert_devices("离岸客户A", [
         {
@@ -480,9 +520,9 @@ def test_portable_kit_roundtrip(isolated_env: Path):
     })
     assert r_zip.status_code == 200 and r_zip.content[:2] == b"PK"
 
-    # Verify runtime endpoint reports bundled offline Python installers
+    # Verify runtime endpoint returns structured availability (portable/runtime is gitignored)
     rt_info = client.get("/api/diag/portable-runtime").json()
-    assert rt_info["available"] is True and len(rt_info["files"]) >= 2
+    assert isinstance(rt_info.get("available"), bool) and isinstance(rt_info.get("files"), list)
 
     # 2. Load portable_inspector.py in isolation & verify pure-stdlib XLSX reader (NO openpyxl!)
     spec = importlib.util.spec_from_file_location("portable_inspector_test", str(kit_dir / "portable_inspector.py"))
@@ -590,7 +630,7 @@ def test_v023_redfish_catalog_excel_smart_import_and_semantics(isolated_env: Pat
     from app.services.protocols.base import CommandResult
     from app.services.protocols.redfish_client import RedfishClient, RedfishNotFound
 
-    client = TestClient(app)
+    client = _auth_client()
     r_cat = client.get("/api/tools/redfish-catalog")
     assert r_cat.status_code == 200
     catalog = r_cat.json()["commands"]
@@ -770,7 +810,7 @@ def test_v025_slim_offline_kit_and_curl_scripts(isolated_env: Path):
     import tarfile
     from app.main import app
 
-    client = TestClient(app)
+    client = _auth_client()
     storage.create_customer("离线脚本客户")
     res = storage.batch_add_or_upsert_devices("离线脚本客户", [
         {
@@ -935,7 +975,7 @@ def test_v025_slim_offline_kit_and_curl_scripts(isolated_env: Path):
 def test_v027_delete_tools_logs_and_reports(isolated_env: Path):
     from app.main import app
 
-    client = TestClient(app)
+    client = _auth_client()
     info = demo_data.seed_demo_customer("删除测试客户")
     run_rel = f"{info['date_str']}/{info['time_str']}"
     rep = analyzer.analyze_and_generate_report("删除测试客户", info["date_str"], info["time_str"], use_ai=False)
@@ -971,7 +1011,7 @@ def test_v027_delete_tools_logs_and_reports(isolated_env: Path):
 def test_v028_manual_template_report(isolated_env: Path):
     from app.main import app
 
-    client = TestClient(app)
+    client = _auth_client()
     storage.create_customer("手工模版客户")
     storage.batch_add_or_upsert_devices("手工模版客户", [
         {"name": "SRV-01", "bmc_ip": "10.1.1.1", "device_type": "server", "vendor": "Dell", "model": "R740", "serial_number": "SN-SRV-1"},
@@ -1003,25 +1043,21 @@ def test_v028_manual_template_report(isolated_env: Path):
         hdr = [c.text.strip() for c in tbl.rows[0].cells]
         if hdr[:2] == ["序号", "设备名称"]:
             dev_list_tbl = tbl
-        elif hdr == ["设备名称", "管理 IP", "类型", "厂家", "健康状态", "检查结论"]:
-            summary_tbl = tbl
-        elif hdr == ["级别", "设备名称", "IP", "异常项", "详细信息"]:
+        elif hdr == ["序号", "级别", "设备 / IP", "巡检项", "部件", "问题描述", "处理建议"]:
             anomaly_tbl = tbl
         elif hdr == ["序号", "巡检项", "检查内容", "巡检结果", "备注"]:
             checklist_tbls.append(tbl)
 
     assert dev_list_tbl is not None
     dl_text = "\n".join(c.text for r in dev_list_tbl.rows for c in r.cells)
-    for tok in ("服务器（共 1 台）", "存储设备（共 1 台）", "交换机（共 1 台）", "SRV-01", "STO-01", "SW-01", "SN-STO-1", "健康"):
-        assert tok in dl_text, f"Missing {tok} in Chapter 1.1"
-    # Every non-header, non-category row must be marked 健康
+    for tok in ("服务器（共 1 台）", "存储设备（共 1 台）", "交换机（共 1 台）", "SRV-01", "STO-01", "SW-01", "SN-STO-1", "正常"):
+        assert tok in dl_text, f"Missing {tok} in Chapter 2"
+    # Every non-header, non-category row must be marked 正常
     data_rows = [r for r in dev_list_tbl.rows[1:] if len({c._tc for c in r.cells}) > 1]
     assert len(data_rows) == 3
-    assert all(r.cells[6].text.strip() == "健康" for r in data_rows)
+    assert all(r.cells[6].text.strip() == "正常" for r in data_rows)
 
-    # Chapters 2 & 3 each have header + exactly 3 blank rows
-    assert summary_tbl is not None and len(summary_tbl.rows) == 4
-    assert all(c.text.strip() == "" for r in summary_tbl.rows[1:] for c in r.cells)
+    # Chapter 3 has header + 3 blank rows
     assert anomaly_tbl is not None and len(anomaly_tbl.rows) == 4
     assert all(c.text.strip() == "" for r in anomaly_tbl.rows[1:] for c in r.cells)
 

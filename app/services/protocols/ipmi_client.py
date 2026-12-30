@@ -1,4 +1,4 @@
-"""Dual-backend IPMI client: external ipmitool binary OR built-in pure-Python pyghmi."""
+"""Dual-backend IPMI client: external ipmitool binary OR built-in pure-Python pyghmi with enforced timeouts."""
 
 from __future__ import annotations
 
@@ -7,11 +7,37 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from app.config import BASE_DIR
+from app.logging_setup import get_logger
 from app.services.protocols.base import CommandResult, redact_secrets, target_mgmt_ip
+
+_LOG = get_logger("ipmi")
+_T = TypeVar("_T")
+
+
+def _run_with_timeout(fn: Callable[[], _T], timeout: float, label: str) -> _T:
+    """Execute blocking pyghmi call in a daemon thread with strict timeout (L2)."""
+    result: dict[str, Any] = {}
+    err: dict[str, BaseException] = {}
+
+    def _target() -> None:
+        try:
+            result["value"] = fn()
+        except BaseException as exc:
+            err["exc"] = exc
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(timeout=max(1.0, float(timeout)))
+    if t.is_alive():
+        raise TimeoutError(f"{label} 超时 ({int(timeout)}s)")
+    if "exc" in err:
+        raise err["exc"]
+    return result["value"]
 
 
 def detect_ipmitool_binary(configured_path: str = "") -> str | None:
@@ -74,7 +100,7 @@ def _exec_ipmitool(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
+            timeout=max(1, int(timeout)),
             shell=False,
         )
         out = (proc.stdout or "").strip()
@@ -88,7 +114,7 @@ def _exec_ipmitool(
         return False, "", str(exc)
 
 
-def _exec_pyghmi_command(ipmi_cmd: Any, command_str: str) -> tuple[bool, str, str]:
+def _exec_pyghmi_command_sync(ipmi_cmd: Any, command_str: str) -> tuple[bool, str, str]:
     norm = " ".join(command_str.lower().split())
     try:
         if norm.startswith("power status") or norm == "chassis power status":
@@ -177,32 +203,59 @@ class IPMIClient:
         self.port = port
         self.username = username
         self.password = password
-        self.timeout = timeout
+        self.timeout = max(1, int(timeout))
         self.binary = detect_ipmitool_binary(ipmitool_path)
         self.backend = "ipmitool" if self.binary else "pyghmi"
         self._pyghmi_cmd: Any = None
 
-    def __enter__(self) -> "IPMIClient":
-        if self.backend == "pyghmi":
-            from pyghmi.ipmi.command import Command
-            self._pyghmi_cmd = Command(
+    def connect(self) -> None:
+        if self.backend != "pyghmi":
+            return
+        from pyghmi.ipmi.command import Command
+
+        def _open() -> Any:
+            cmd = Command(
                 bmc=self.host,
                 userid=self.username,
                 password=self.password,
                 port=self.port,
                 keepalive=False,
             )
+            sess = getattr(cmd, "ipmi_session", None)
+            sock = getattr(sess, "socket", None)
+            if sock is not None and hasattr(sock, "settimeout"):
+                try:
+                    sock.settimeout(float(self.timeout))
+                except OSError:
+                    pass
+            return cmd
+
+        try:
+            self._pyghmi_cmd = _run_with_timeout(_open, self.timeout, f"pyghmi 连接 {self.host}:{self.port}")
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._pyghmi_cmd is not None:
+            cmd = self._pyghmi_cmd
+            self._pyghmi_cmd = None
+            try:
+                sess = getattr(cmd, "ipmi_session", None)
+                if sess is not None:
+                    _run_with_timeout(sess.logout, 3.0, "pyghmi 注销")
+            except Exception as exc:
+                _LOG.debug("pyghmi logout warning for %s: %s", self.host, exc)
+
+    def __enter__(self) -> "IPMIClient":
+        self.connect()
         return self
 
     def __exit__(self, *_: Any) -> None:
-        if self._pyghmi_cmd is not None:
-            try:
-                self._pyghmi_cmd.ipmi_session.logout()
-            except Exception:
-                pass
-            self._pyghmi_cmd = None
+        self.close()
 
-    def exec_raw(self, command_str: str) -> tuple[bool, str, str]:
+    def exec_raw(self, command_str: str, timeout: int | None = None) -> tuple[bool, str, str]:
+        eff_timeout = max(1, int(timeout if timeout is not None else self.timeout))
         if self.binary:
             return _exec_ipmitool(
                 self.binary,
@@ -211,14 +264,24 @@ class IPMIClient:
                 self.username,
                 self.password,
                 command_str,
-                self.timeout,
+                eff_timeout,
             )
-        return _exec_pyghmi_command(self._pyghmi_cmd, command_str)
+        if self._pyghmi_cmd is None:
+            return False, "", "pyghmi 会话未建立"
+        try:
+            return _run_with_timeout(
+                lambda: _exec_pyghmi_command_sync(self._pyghmi_cmd, command_str),
+                eff_timeout,
+                f"pyghmi 执行 {command_str}",
+            )
+        except TimeoutError as exc:
+            return False, "", str(exc)
 
     def run_command(self, cmd: dict[str, Any], redact_list: list[str]) -> CommandResult:
         t0 = time.monotonic()
         raw_cmd = str(cmd.get("command", ""))
-        ok, out, err = self.exec_raw(raw_cmd)
+        cmd_timeout = int(cmd.get("timeout") or self.timeout)
+        ok, out, err = self.exec_raw(raw_cmd, timeout=cmd_timeout)
         return CommandResult(
             command_id=str(cmd.get("id", raw_cmd)),
             name=str(cmd.get("name", raw_cmd)),

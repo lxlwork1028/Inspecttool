@@ -12,12 +12,23 @@ DATA_DIR = BASE_DIR / "data"
 SYSTEM_DATA_DIR = DATA_DIR / "_system"
 TOOLS_DIR = DATA_DIR / "inspect" / "tools"
 LOG_DIR = BASE_DIR / "log"
+APP_LOG_DIR = LOG_DIR / "_app"
 TEMPLATES_DIR = BASE_DIR / "templates"
+DOCS_DIR = BASE_DIR / "docs"
 
 CUSTOMERS_FILE = SYSTEM_DATA_DIR / "customers.json"
 SETTINGS_FILE = SYSTEM_DATA_DIR / "settings.json"
+USERS_FILE = SYSTEM_DATA_DIR / "users.json"
+MASTER_KEY_FILE = SYSTEM_DATA_DIR / ".master.key"
+INSTANCE_LOCK_FILE = SYSTEM_DATA_DIR / ".instance.lock"
 EXCEL_TEMPLATE_FILE = TEMPLATES_DIR / "device_import_template.xlsx"
 WORD_TEMPLATE_FILE = TEMPLATES_DIR / "inspection_report_template.docx"
+HELP_DOC_FILE = DOCS_DIR / "HELP.md"
+
+APP_AUTHOR = "lxlwork1028"
+APP_COPYRIGHT = "© 2026 lxlwork1028. All Rights Reserved."
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8999
 
 # Reserved Windows filenames & forbidden characters
 _WIN_RESERVED = {
@@ -30,7 +41,7 @@ _INVALID_SEGMENT_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 def ensure_base_dirs() -> None:
     """Create required directory layout on startup."""
-    for directory in (DATA_DIR, SYSTEM_DATA_DIR, TOOLS_DIR, LOG_DIR, TEMPLATES_DIR):
+    for directory in (DATA_DIR, SYSTEM_DATA_DIR, TOOLS_DIR, LOG_DIR, APP_LOG_DIR, TEMPLATES_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
 

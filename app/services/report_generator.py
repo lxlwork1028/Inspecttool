@@ -1,4 +1,13 @@
-"""Word (.docx) inspection report template generator and filler with embedded charts."""
+"""Restrained ops-style Word (.docx) inspection report generator following srv_inspect_tool spec.
+
+Design principles:
+- White background, dark text, thin gray borders, subtle header/label tint (#F2F2F2 / #F7F7F7).
+- NO heavy dark-blue banners, NO colored status cell backgrounds, NO Emoji, NO AI-flavored wording.
+- Text-only semantic colors for status values.
+- A4 portrait, Calibri + Microsoft YaHei, fixed table widths, tblHeader, cantSplit, keepNext.
+- Cover hides header/footer (titlePg); body footer displays native PAGE / NUMPAGES fields.
+- Delivery Word shows dates only (no HH:MM:SS), omits generation timestamp, matrix legend, and footnotes.
+"""
 
 from __future__ import annotations
 
@@ -14,13 +23,12 @@ from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from docx.shared import Cm, Inches, Pt, RGBColor
+from docx.shared import Cm, Pt, RGBColor
 
 from app.config import BASE_DIR, WORD_TEMPLATE_FILE
 
 
 def _configure_chart_fonts() -> None:
-    """Register bundled CJK fonts (for headless Linux) and configure cross-platform fallbacks."""
     from matplotlib import font_manager
 
     font_names: list[str] = []
@@ -54,62 +62,67 @@ def _configure_chart_fonts() -> None:
 
 _configure_chart_fonts()
 
-COLOR_PRIMARY = RGBColor(0x1E, 0x3A, 0x5F)
-COLOR_ACCENT = RGBColor(0x25, 0x63, 0xEB)
-COLOR_MUTED = RGBColor(0x64, 0x74, 0x8B)
-COLOR_TEXT = RGBColor(0x1F, 0x29, 0x37)
-HEX_PRIMARY = "1E3A5F"
-HEX_STRIPE = "F8FAFC"
-HEX_BORDER = "CBD5E1"
+# Restrained palette matching srv_inspect_tool/internal/report/docx.go
+HEX_TITLE = "1F2937"
+HEX_TEXT = "262626"
+HEX_MUTED = "666666"
+HEX_LINE = "BFBFBF"
+HEX_LINE_DK = "7F7F7F"
+HEX_HDR_BG = "F2F2F2"
+HEX_LABEL_BG = "F7F7F7"
 
-STATUS_BADGE_COLORS = {
-    "healthy": ("DCFCE7", "166534"),
-    "warning": ("FEF3C7", "92400E"),
-    "critical": ("FEE2E2", "991B1B"),
-    "unknown": ("E2E8F0", "475569"),
-}
+# Text-only status colors (no colored cell backgrounds)
+CLR_OK_HEX = "2E7D32"
+CLR_INFO_HEX = "4A6572"
+CLR_WARN_HEX = "B26A00"
+CLR_CRIT_HEX = "B71C1C"
+CLR_FAIL_HEX = "595959"
+CLR_SKIP_HEX = "7F7F7F"
+
+# Low-saturation chart colors
+CHART_OK = "#5B8C6E"
+CHART_WARN = "#C99746"
+CHART_CRIT = "#B85252"
+CHART_GRAY = "#8B95A1"
 
 
-def _set_run_font(run: Any, name: str = "Microsoft YaHei", size_pt: float = 10.5, bold: bool = False, color: RGBColor | None = None) -> None:
-    run.font.name = name
+def _rgb(hex_str: str) -> RGBColor:
+    h = hex_str.lstrip("#")
+    return RGBColor(int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+CLR_TITLE = _rgb(HEX_TITLE)
+CLR_TEXT = _rgb(HEX_TEXT)
+CLR_MUTED = _rgb(HEX_MUTED)
+
+FONT_LATIN = "Calibri"
+FONT_CJK = "微软雅黑"
+CONTENT_WIDTH_CM = 17.6  # A4 21.0 - 2 * 1.7cm margins
+
+
+def _set_run_font(run: Any, size_pt: float = 9.5, bold: bool = False, color: RGBColor = CLR_TEXT) -> None:
+    run.font.name = FONT_LATIN
     rpr = run._element.get_or_add_rPr()
     rfonts = rpr.get_or_add_rFonts()
-    rfonts.set(qn("w:eastAsia"), name)
-    rfonts.set(qn("w:ascii"), name)
-    rfonts.set(qn("w:hAnsi"), name)
+    rfonts.set(qn("w:ascii"), FONT_LATIN)
+    rfonts.set(qn("w:hAnsi"), FONT_LATIN)
+    rfonts.set(qn("w:eastAsia"), FONT_CJK)
     run.font.size = Pt(size_pt)
     run.bold = bold
-    if color is not None:
-        run.font.color.rgb = color
+    run.font.color.rgb = color
 
 
 def _set_cell_bg(cell: Any, fill_hex: str) -> None:
     tcPr = cell._tc.get_or_add_tcPr()
     for old in tcPr.findall(qn("w:shd")):
         tcPr.remove(old)
-    shd = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>')
-    tcPr.append(shd)
+    tcPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>'))
 
 
-def _set_table_borders(table: Any, color: str = HEX_BORDER) -> None:
-    tblPr = table._tbl.tblPr
-    for old in tblPr.findall(qn("w:tblBorders")):
-        tblPr.remove(old)
-    borders = parse_xml(
-        f'<w:tblBorders {nsdecls("w")}>'
-        f'  <w:top w:val="single" w:sz="4" w:space="0" w:color="{color}"/>'
-        f'  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="{HEX_PRIMARY}"/>'
-        f'  <w:left w:val="none"/>'
-        f'  <w:right w:val="none"/>'
-        f'  <w:insideH w:val="single" w:sz="4" w:space="0" w:color="{color}"/>'
-        f'  <w:insideV w:val="single" w:sz="4" w:space="0" w:color="E2E8F0"/>'
-        f'</w:tblBorders>'
-    )
-    tblPr.append(borders)
-
-
-def _set_cell_padding(cell: Any, top: int = 80, bottom: int = 80, left: int = 110, right: int = 110) -> None:
+def _set_cell_padding(cell: Any, top: int = 70, bottom: int = 70, left: int = 95, right: int = 95) -> None:
     tcPr = cell._tc.get_or_add_tcPr()
+    for old in tcPr.findall(qn("w:tcMar")):
+        tcPr.remove(old)
     tcMar = OxmlElement("w:tcMar")
     for side, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
         node = OxmlElement(f"w:{side}")
@@ -119,532 +132,703 @@ def _set_cell_padding(cell: Any, top: int = 80, bottom: int = 80, left: int = 11
     tcPr.append(tcMar)
 
 
-def _replace_in_paragraph(paragraph: Any, mapping: dict[str, str]) -> None:
-    """Replace placeholders even when Microsoft Word split {{key}} across multiple runs."""
-    full_text = "".join(r.text for r in paragraph.runs)
-    if not full_text or "{{" not in full_text:
-        return
-    updated = full_text
-    changed = False
-    for key, val in mapping.items():
-        token = "{{" + key + "}}"
-        if token in updated:
-            updated = updated.replace(token, val)
-            changed = True
-    if not changed:
-        return
-    # Preserve first run's style, consolidate text cleanly
-    first_run = paragraph.runs[0]
-    for r in paragraph.runs[1:]:
-        r.text = ""
-    first_run.text = updated
+def _set_table_borders(table: Any, inner: str = HEX_LINE, outer: str = HEX_LINE_DK) -> None:
+    tblPr = table._tbl.tblPr
+    for old in tblPr.findall(qn("w:tblBorders")):
+        tblPr.remove(old)
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        f'  <w:top w:val="single" w:sz="6" w:space="0" w:color="{outer}"/>'
+        f'  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="{outer}"/>'
+        f'  <w:left w:val="single" w:sz="4" w:space="0" w:color="{inner}"/>'
+        f'  <w:right w:val="single" w:sz="4" w:space="0" w:color="{inner}"/>'
+        f'  <w:insideH w:val="single" w:sz="4" w:space="0" w:color="{inner}"/>'
+        f'  <w:insideV w:val="single" w:sz="4" w:space="0" w:color="{inner}"/>'
+        f'</w:tblBorders>'
+    )
+    tblPr.append(borders)
 
 
-def _insert_paragraph_after(anchor_p: Any, text: str = "") -> Any:
-    new_p = OxmlElement("w:p")
-    anchor_p._p.addnext(new_p)
-    from docx.text.paragraph import Paragraph
-    p = Paragraph(new_p, anchor_p._parent)
-    if text:
-        run = p.add_run(text)
-        _set_run_font(run, size_pt=10, color=COLOR_TEXT)
+def _set_table_borderless(table: Any) -> None:
+    tblPr = table._tbl.tblPr
+    for old in tblPr.findall(qn("w:tblBorders")):
+        tblPr.remove(old)
+    tblPr.append(parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        '  <w:top w:val="none"/><w:bottom w:val="none"/>'
+        '  <w:left w:val="none"/><w:right w:val="none"/>'
+        '  <w:insideH w:val="none"/><w:insideV w:val="none"/>'
+        '</w:tblBorders>'
+    ))
+
+
+def _apply_fixed_table_widths(table: Any, widths_cm: list[float]) -> None:
+    """Enforce tblLayout=fixed and explicit tblGrid/tcW in twips for consistent Word/WPS rendering."""
+    table.autofit = False
+    tbl = table._tbl
+    tblPr = tbl.tblPr
+    total_twips = sum(int(round(w * 566.929)) for w in widths_cm)
+    for tag in ("w:tblW", "w:tblLayout"):
+        for old in tblPr.findall(qn(tag)):
+            tblPr.remove(old)
+    tblW = OxmlElement("w:tblW")
+    tblW.set(qn("w:w"), str(total_twips))
+    tblW.set(qn("w:type"), "dxa")
+    tblPr.append(tblW)
+    tblLayout = OxmlElement("w:tblLayout")
+    tblLayout.set(qn("w:type"), "fixed")
+    tblPr.append(tblLayout)
+
+    for old_grid in tbl.findall(qn("w:tblGrid")):
+        tbl.remove(old_grid)
+    grid = OxmlElement("w:tblGrid")
+    for w in widths_cm:
+        col = OxmlElement("w:gridCol")
+        col.set(qn("w:w"), str(int(round(w * 566.929))))
+        grid.append(col)
+    tblPr.addnext(grid)
+
+    for row in table.rows:
+        seen_tcs: set[int] = set()
+        for idx, cell in enumerate(row.cells):
+            if id(cell._tc) in seen_tcs:
+                continue
+            seen_tcs.add(id(cell._tc))
+            if idx < len(widths_cm):
+                tcPr = cell._tc.get_or_add_tcPr()
+                for old_tcw in tcPr.findall(qn("w:tcW")):
+                    tcPr.remove(old_tcw)
+                tcW = OxmlElement("w:tcW")
+                tcW.set(qn("w:w"), str(int(round(widths_cm[idx] * 566.929))))
+                tcW.set(qn("w:type"), "dxa")
+                tcPr.append(tcW)
+
+
+def _mark_header_row(row: Any) -> None:
+    trPr = row._tr.get_or_add_trPr()
+    trPr.append(OxmlElement("w:tblHeader"))
+    trPr.append(OxmlElement("w:cantSplit"))
+
+
+def _mark_cant_split(row: Any) -> None:
+    row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
+
+
+def _keep_rows_together(table: Any) -> None:
+    """Set keepNext on paragraphs of rows 0..N-2 so compact tables don't split across pages."""
+    rows = table.rows
+    for row in rows[:-1]:
+        for cell in row.cells:
+            for p in cell.paragraphs:
+                p.paragraph_format.keep_with_next = True
+
+
+def _add_xml_field(paragraph: Any, field_name: str, size_pt: float = 8.0, color: RGBColor = CLR_MUTED) -> None:
+    r_begin = paragraph.add_run()
+    _set_run_font(r_begin, size_pt=size_pt, color=color)
+    fld_begin = OxmlElement("w:fldChar")
+    fld_begin.set(qn("w:fldCharType"), "begin")
+    r_begin._r.append(fld_begin)
+
+    r_instr = paragraph.add_run()
+    _set_run_font(r_instr, size_pt=size_pt, color=color)
+    instr = OxmlElement("w:instrText")
+    instr.set(qn("xml:space"), "preserve")
+    instr.text = f" {field_name} "
+    r_instr._r.append(instr)
+
+    r_sep = paragraph.add_run()
+    fld_sep = OxmlElement("w:fldChar")
+    fld_sep.set(qn("w:fldCharType"), "separate")
+    r_sep._r.append(fld_sep)
+
+    r_val = paragraph.add_run("1")
+    _set_run_font(r_val, size_pt=size_pt, color=color)
+
+    r_end = paragraph.add_run()
+    fld_end = OxmlElement("w:fldChar")
+    fld_end.set(qn("w:fldCharType"), "end")
+    r_end._r.append(fld_end)
+
+
+def _setup_page_and_headers(doc: Document, header_text: str) -> None:
+    for section in doc.sections:
+        section.page_width = Cm(21.0)
+        section.page_height = Cm(29.7)
+        section.left_margin = Cm(1.7)
+        section.right_margin = Cm(1.7)
+        section.top_margin = Cm(1.8)
+        section.bottom_margin = Cm(1.8)
+        section.different_first_page_header_footer = True
+
+        # Empty cover header/footer
+        section.first_page_header.paragraphs[0].text = ""
+        section.first_page_footer.paragraphs[0].text = ""
+
+        hp = section.header.paragraphs[0]
+        hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        _set_run_font(hp.add_run(header_text), size_pt=8.0, color=CLR_MUTED)
+        hp._p.get_or_add_pPr().append(
+            parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="4" w:space="3" w:color="{HEX_LINE}"/></w:pBdr>')
+        )
+
+        fp = section.footer.paragraphs[0]
+        fp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _set_run_font(fp.add_run("第 "), size_pt=8.0, color=CLR_MUTED)
+        _add_xml_field(fp, "PAGE", size_pt=8.0, color=CLR_MUTED)
+        _set_run_font(fp.add_run(" 页 / 共 "), size_pt=8.0, color=CLR_MUTED)
+        _add_xml_field(fp, "NUMPAGES", size_pt=8.0, color=CLR_MUTED)
+        _set_run_font(fp.add_run(" 页"), size_pt=8.0, color=CLR_MUTED)
+
+
+def _add_h1(doc: Document, text: str) -> Any:
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(14)
+    p.paragraph_format.space_after = Pt(6)
+    p.paragraph_format.keep_with_next = True
+    _set_run_font(p.add_run(text), size_pt=13.0, bold=True, color=CLR_TITLE)
+    p._p.get_or_add_pPr().append(
+        parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="6" w:space="3" w:color="{HEX_LINE_DK}"/></w:pBdr>')
+    )
     return p
 
 
-def _insert_element_after(anchor_el: Any, new_el: Any) -> None:
-    anchor_el.addnext(new_el)
+def _add_h2(doc: Document, text: str) -> Any:
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(10)
+    p.paragraph_format.space_after = Pt(3)
+    p.paragraph_format.keep_with_next = True
+    _set_run_font(p.add_run(text), size_pt=10.5, bold=True, color=CLR_TITLE)
+    return p
 
 
-def _build_health_chart(stats: dict[str, int]) -> io.BytesIO:
-    labels = ["正常", "警告", "严重", "未知"]
-    values = [stats.get("healthy", 0), stats.get("warning", 0), stats.get("critical", 0), stats.get("unknown", 0)]
-    colors = ["#16A34A", "#D97706", "#DC2626", "#94A3B8"]
+def _add_sublabel(doc: Document, text: str) -> Any:
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(5)
+    p.paragraph_format.space_after = Pt(2)
+    p.paragraph_format.keep_with_next = True
+    _set_run_font(p.add_run(text), size_pt=9.0, bold=True, color=CLR_TITLE)
+    return p
 
-    # Keep only non-zero slices for cleaner pie chart
-    nz = [(l, v, c) for l, v, c in zip(labels, values, colors) if v > 0]
-    fig, ax = plt.subplots(figsize=(5.2, 3.0), dpi=160)
-    if not nz:
-        ax.text(0.5, 0.5, "暂无数据", ha="center", va="center", fontsize=12)
-        ax.axis("off")
-    else:
-        wedges, texts, autotexts = ax.pie(
-            [x[1] for x in nz],
-            labels=[f"{x[0]} ({x[1]}台)" for x in nz],
-            colors=[x[2] for x in nz],
-            autopct="%1.1f%%",
-            startangle=130,
-            wedgeprops={"width": 0.45, "edgecolor": "white", "linewidth": 2},
-            textprops={"fontsize": 9.5, "color": "#1F2937"},
-        )
-        for t in autotexts:
-            t.set_fontsize(8.5)
-            t.set_color("#FFFFFF")
-            t.set_fontweight("bold")
-        total = sum(x[1] for x in nz)
-        ax.text(0, 0, f"共 {total} 台", ha="center", va="center", fontsize=11, fontweight="bold", color="#1E3A5F")
-    ax.set_title("设备健康状态分布", fontsize=11.5, fontweight="bold", color="#1E3A5F", pad=8)
-    fig.tight_layout()
+
+def _status_color(label_or_code: str) -> RGBColor:
+    low = str(label_or_code or "").strip().lower()
+    if low in {"healthy", "ok", "normal", "正常", "通过", "健康"}:
+        return _rgb(CLR_OK_HEX)
+    if low in {"info", "关注", "提示"}:
+        return _rgb(CLR_INFO_HEX)
+    if low in {"warning", "warn", "告警", "警告"}:
+        return _rgb(CLR_WARN_HEX)
+    if low in {"critical", "严重", "异常", "故障"}:
+        return _rgb(CLR_CRIT_HEX)
+    if low in {"failed", "unknown", "失败", "采集失败"}:
+        return _rgb(CLR_FAIL_HEX)
+    return _rgb(CLR_SKIP_HEX)
+
+
+def _add_styled_table(
+    doc: Document,
+    headers: list[str],
+    widths_cm: list[float],
+    rows: list[list[tuple[str, bool, RGBColor | None, int]]],
+    font_size: float = 8.4,
+    pad_v: int = 58,
+    pad_h: int = 75,
+) -> Any:
+    tbl = doc.add_table(rows=1, cols=len(headers))
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borders(tbl)
+    _mark_header_row(tbl.rows[0])
+    for i, h in enumerate(headers):
+        cell = tbl.rows[0].cells[i]
+        _set_cell_bg(cell, HEX_HDR_BG)
+        _set_cell_padding(cell, pad_v + 10, pad_v + 10, pad_h, pad_h)
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _set_run_font(p.add_run(h), size_pt=font_size, bold=True, color=CLR_TITLE)
+
+    for r_spec in rows:
+        row = tbl.add_row()
+        _mark_cant_split(row)
+        for c_idx, (txt, bold, color, align) in enumerate(r_spec):
+            cell = row.cells[c_idx]
+            _set_cell_padding(cell, pad_v, pad_v, pad_h, pad_h)
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            p = cell.paragraphs[0]
+            p.alignment = align
+            _set_run_font(p.add_run(txt), size_pt=font_size, bold=bold, color=color or CLR_TEXT)
+
+    _apply_fixed_table_widths(tbl, widths_cm)
+    return tbl
+
+
+def _build_status_bar_chart(stats: dict[str, int]) -> io.BytesIO:
+    labels = ["正常", "告警", "严重", "采集失败"]
+    vals = [stats.get("healthy", 0), stats.get("warning", 0), stats.get("critical", 0), stats.get("unknown", 0)]
+    colors = [CHART_OK, CHART_WARN, CHART_CRIT, CHART_GRAY]
+
+    fig, ax = plt.subplots(figsize=(4.4, 2.55), dpi=180)
+    bars = ax.bar(labels, vals, color=colors, width=0.52, edgecolor="none")
+    max_v = max(vals) if vals else 0
+    for bar, v in zip(bars, vals):
+        if v > 0:
+            ax.text(bar.get_x() + bar.get_width() / 2, v + max(max_v * 0.03, 0.08), str(v), ha="center", va="bottom", fontsize=8.5, fontweight="bold", color="#262626")
+    ax.set_ylim(0, max(max_v * 1.28, 1.5))
+    ax.yaxis.get_major_locator().set_params(integer=True)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("#BFBFBF")
+    ax.spines["bottom"].set_color("#BFBFBF")
+    ax.grid(axis="y", linestyle="-", linewidth=0.4, color="#E5E7EB")
+    ax.set_axisbelow(True)
+    ax.tick_params(axis="both", labelsize=8.5, colors="#4B5563")
+    ax.set_title("图 1  设备健康状态分布（台）", fontsize=9.2, fontweight="bold", color="#1F2937", pad=8)
+    fig.tight_layout(pad=0.6)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+    fig.savefig(buf, format="png", facecolor="white")
     plt.close(fig)
     buf.seek(0)
     return buf
 
 
-def _build_type_chart(type_counts: dict[str, int]) -> io.BytesIO:
-    fig, ax = plt.subplots(figsize=(5.2, 3.0), dpi=160)
-    if not type_counts:
-        ax.text(0.5, 0.5, "暂无数据", ha="center", va="center", fontsize=12)
+def _build_category_bar_chart(cat_stats: list[dict[str, Any]]) -> io.BytesIO:
+    fig, ax = plt.subplots(figsize=(4.4, 2.55), dpi=180)
+    if not cat_stats:
+        ax.text(0.5, 0.5, "无严重或告警问题", ha="center", va="center", fontsize=9.5, color="#666666")
         ax.axis("off")
     else:
-        labels = list(type_counts.keys())
-        values = list(type_counts.values())
-        palette = ["#2563EB", "#0D9488", "#6366F1", "#64748B"]
-        bars = ax.bar(labels, values, color=[palette[i % len(palette)] for i in range(len(labels))], width=0.52)
-        for bar, v in zip(bars, values):
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.08, f"{v}台", ha="center", va="bottom", fontsize=9.5, color="#1E3A5F", fontweight="bold")
-        ax.set_ylim(0, max(values) * 1.3 + 0.5)
+        labels = [c["title"] for c in cat_stats]
+        crit = [c["critical"] for c in cat_stats]
+        warn = [c["warning"] for c in cat_stats]
+        x = range(len(labels))
+        b1 = ax.bar(x, crit, width=0.5, color=CHART_CRIT, label="严重")
+        b2 = ax.bar(x, warn, width=0.5, bottom=crit, color=CHART_WARN, label="告警")
+        # Hide 0-value data labels per spec
+        for rect, v in zip(b1, crit):
+            if v > 0:
+                ax.text(rect.get_x() + rect.get_width() / 2, v / 2, str(v), ha="center", va="center", fontsize=7.5, color="white", fontweight="bold")
+        for rect, c_v, w_v in zip(b2, crit, warn):
+            if w_v > 0:
+                ax.text(rect.get_x() + rect.get_width() / 2, c_v + w_v / 2, str(w_v), ha="center", va="center", fontsize=7.5, color="white", fontweight="bold")
+        max_t = max((c + w for c, w in zip(crit, warn)), default=1)
+        ax.set_ylim(0, max(max_t * 1.3, 1.5))
+        ax.yaxis.get_major_locator().set_params(integer=True)
+        ax.set_xticks(list(x))
+        ax.set_xticklabels(labels, fontsize=7.8, rotation=20 if len(labels) > 4 else 0, ha="right" if len(labels) > 4 else "center")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.spines["left"].set_color("#CBD5E1")
-        ax.spines["bottom"].set_color("#CBD5E1")
-        ax.grid(axis="y", linestyle="--", alpha=0.4, color="#CBD5E1")
-        ax.tick_params(axis="both", labelsize=9.5, colors="#334155")
-        ax.set_ylabel("设备数量（台）", fontsize=9, color="#475569")
-    ax.set_title("巡检设备类型构成", fontsize=11.5, fontweight="bold", color="#1E3A5F", pad=8)
-    fig.tight_layout()
+        ax.spines["left"].set_color("#BFBFBF")
+        ax.spines["bottom"].set_color("#BFBFBF")
+        ax.grid(axis="y", linestyle="-", linewidth=0.4, color="#E5E7EB")
+        ax.set_axisbelow(True)
+        ax.tick_params(axis="y", labelsize=8.5, colors="#4B5563")
+        ax.legend(frameon=False, fontsize=7.8, loc="upper right", ncol=2)
+    ax.set_title("图 2  问题分类统计（项）", fontsize=9.2, fontweight="bold", color="#1F2937", pad=8)
+    fig.tight_layout(pad=0.6)
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+    fig.savefig(buf, format="png", facecolor="white")
     plt.close(fig)
     buf.seek(0)
     return buf
 
 
-def generate_word_template(output_path: Path | None = None) -> Path:
-    """Create a polished reusable Word (.docx) inspection report template."""
-    target = output_path or WORD_TEMPLATE_FILE
-    target.parent.mkdir(parents=True, exist_ok=True)
-    doc = Document()
-
-    for section in doc.sections:
-        section.top_margin = Cm(2.0)
-        section.bottom_margin = Cm(2.0)
-        section.left_margin = Cm(2.0)
-        section.right_margin = Cm(2.0)
-        hdr = section.header.paragraphs[0]
-        hdr.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-        hr = hdr.add_run("{{org_name}}  |  机房设备巡检报告")
-        _set_run_font(hr, size_pt=8.5, color=COLOR_MUTED)
-        ftr = section.footer.paragraphs[0]
-        ftr.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        fr = ftr.add_run("客户：{{customer_name}}  |  巡检日期：{{inspection_date}}  |  内部资料")
-        _set_run_font(fr, size_pt=8.5, color=COLOR_MUTED)
-
-    # Cover page
+def _write_cover_page(doc: Document, title: str, customer_name: str, date_display: str, overall_status: str, inspector_name: str, org_name: str) -> None:
     sp = doc.add_paragraph()
-    sp.paragraph_format.space_before = Pt(72)
-    tag = doc.add_paragraph()
-    tag.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    rt = tag.add_run("DATA CENTER INSPECTION REPORT")
-    _set_run_font(rt, size_pt=11, bold=True, color=COLOR_ACCENT)
+    sp.paragraph_format.space_before = Pt(110)
 
-    title_p = doc.add_paragraph()
-    title_p.paragraph_format.space_before = Pt(10)
-    title_p.paragraph_format.space_after = Pt(14)
-    rt2 = title_p.add_run("{{report_title}}")
-    _set_run_font(rt2, size_pt=26, bold=True, color=COLOR_PRIMARY)
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_title.paragraph_format.space_after = Pt(10)
+    _set_run_font(p_title.add_run(title), size_pt=22, bold=True, color=CLR_TITLE)
 
-    sub_p = doc.add_paragraph()
-    sub_p.paragraph_format.space_after = Pt(36)
-    rs = sub_p.add_run("服务器、存储设备与网络交换机例行健康检查记录")
-    _set_run_font(rs, size_pt=12, color=COLOR_MUTED)
+    p_sub = doc.add_paragraph()
+    p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_sub.paragraph_format.space_after = Pt(48)
+    _set_run_font(p_sub.add_run(org_name), size_pt=11, color=CLR_MUTED)
 
-    # Cover metadata table (clean human-style fields, no AI/engine metadata)
-    meta_tbl = doc.add_table(rows=5, cols=2)
-    meta_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(meta_tbl, HEX_BORDER)
+    # Subtle centered rule (no thick color banner)
+    p_rule = doc.add_paragraph()
+    p_rule.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    p_rule.paragraph_format.space_after = Pt(40)
+    p_rule._p.get_or_add_pPr().append(
+        parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="6" w:space="1" w:color="{HEX_LINE_DK}"/></w:pBdr>')
+    )
+
+    # Clean metadata table (date ONLY — no HH:MM:SS, no generated_at footer per delivery spec!)
     meta_rows = [
-        ("客户名称", "{{customer_name}}"),
-        ("巡检时间", "{{inspection_date}} {{inspection_time}}"),
-        ("总体状态", "{{overall_status}}"),
-        ("巡检人员", "{{inspector_name}}"),
-        ("出具日期", "{{inspection_date}}"),
+        ("客户名称", customer_name),
+        ("巡检日期", date_display),
+        ("总体结论", overall_status),
+        ("巡检人员", inspector_name),
     ]
+    tbl = doc.add_table(rows=len(meta_rows), cols=2)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borders(tbl, inner=HEX_LINE, outer=HEX_LINE_DK)
     for i, (k, v) in enumerate(meta_rows):
-        c0, c1 = meta_tbl.rows[i].cells
-        c0.width = Cm(4.8)
-        c1.width = Cm(11.6)
-        _set_cell_bg(c0, "F1F5F9")
-        _set_cell_padding(c0, 100, 100, 140, 120)
-        _set_cell_padding(c1, 100, 100, 140, 120)
-        r0 = c0.paragraphs[0].add_run(k)
-        _set_run_font(r0, size_pt=10.5, bold=True, color=COLOR_PRIMARY)
-        r1 = c1.paragraphs[0].add_run(v)
-        _set_run_font(r1, size_pt=10.5, color=COLOR_TEXT)
-
-    note_p = doc.add_paragraph()
-    note_p.paragraph_format.space_before = Pt(110)
-    note_p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-    rn = note_p.add_run("内部资料 · 仅限相关运维与管理人员查阅。")
-    _set_run_font(rn, size_pt=9, color=COLOR_MUTED)
+        row = tbl.rows[i]
+        _mark_cant_split(row)
+        c0, c1 = row.cells[0], row.cells[1]
+        _set_cell_bg(c0, HEX_LABEL_BG)
+        _set_cell_padding(c0, 100, 100, 140, 140)
+        _set_cell_padding(c1, 100, 100, 140, 140)
+        c0.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        c1.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        _set_run_font(c0.paragraphs[0].add_run(k), size_pt=10, bold=True, color=CLR_TITLE)
+        _set_run_font(c1.paragraphs[0].add_run(v), size_pt=10, color=CLR_TEXT)
+    _apply_fixed_table_widths(tbl, [4.2, 9.2])
 
     doc.add_page_break()
 
-    # Section 1: Executive Summary & Device Inventory List
-    def _h1(text: str) -> None:
-        p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(14)
-        p.paragraph_format.space_after = Pt(6)
-        r = p.add_run(text)
-        _set_run_font(r, size_pt=14.5, bold=True, color=COLOR_PRIMARY)
-        pBdr = parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="10" w:space="4" w:color="2563EB"/></w:pBdr>')
-        p._p.get_or_add_pPr().append(pBdr)
 
-    def _h2(text: str) -> None:
-        p = doc.add_paragraph()
-        p.paragraph_format.space_before = Pt(10)
-        p.paragraph_format.space_after = Pt(4)
-        r = p.add_run(text)
-        _set_run_font(r, size_pt=11.5, bold=True, color=COLOR_PRIMARY)
-
-    _h1("一、巡检概况与设备列表")
-    kpi_tbl = doc.add_table(rows=2, cols=5)
-    kpi_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(kpi_tbl, HEX_BORDER)
-    kpi_headers = [("巡检总数", "1E3A5F"), ("正常", "166534"), ("警告", "92400E"), ("严重", "991B1B"), ("未完成", "475569")]
-    kpi_vals = ["{{total_devices}} 台", "{{healthy_count}} 台", "{{warning_count}} 台", "{{critical_count}} 台", "{{unknown_count}} 台"]
-    for i, ((lbl, bg), val) in enumerate(zip(kpi_headers, kpi_vals)):
-        ch = kpi_tbl.rows[0].cells[i]
-        cv = kpi_tbl.rows[1].cells[i]
-        _set_cell_bg(ch, bg)
-        _set_cell_padding(ch, 70, 70, 60, 60)
-        _set_cell_padding(cv, 95, 95, 60, 60)
-        ch.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        cv.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(ch.paragraphs[0].add_run(lbl), size_pt=9.5, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-        _set_run_font(cv.paragraphs[0].add_run(val), size_pt=13, bold=True, color=COLOR_PRIMARY)
-
-    sum_p = doc.add_paragraph()
-    sum_p.paragraph_format.space_before = Pt(10)
-    sum_p.paragraph_format.space_after = Pt(8)
-    sum_p.paragraph_format.line_spacing = 1.45
-    _set_run_font(sum_p.add_run("{{executive_summary}}"), size_pt=10.5, color=COLOR_TEXT)
-
-    _h2("1.1 本次巡检设备列表")
-    doc.add_paragraph().add_run("{{TABLE_DEVICE_LIST}}")
-
-    _h2("1.2 状态与类型分布")
-    doc.add_paragraph().add_run("{{CHARTS_OVERVIEW}}")
-
-    _h1("二、设备检查结论汇总")
-    doc.add_paragraph().add_run("{{TABLE_DEVICE_SUMMARY}}")
-
-    _h1("三、异常与告警清单")
-    doc.add_paragraph().add_run("{{TABLE_ANOMALIES}}")
-
-    _h1("四、维护与处理建议")
-    doc.add_paragraph().add_run("{{SECTION_RECOMMENDATIONS}}")
-
-    _h1("五、单设备检查明细")
-    doc.add_paragraph().add_run("{{SECTION_DEVICE_DETAILS}}")
-
-    doc.save(target)
-    return target
-
-
-def _create_device_list_table(doc: Document, devices: list[dict[str, Any]]) -> Any:
-    """Chapter 1 device inventory table: name, IP, type, model, serial number, health."""
-    headers = ["序号", "设备名称", "管理 IP", "类型", "型号", "序列号", "是否健康"]
-    widths = [Cm(1.1), Cm(3.1), Cm(2.5), Cm(1.8), Cm(3.0), Cm(3.4), Cm(1.9)]
-    tbl = doc.add_table(rows=1, cols=len(headers))
+def _write_kv_table(doc: Document, pairs: list[tuple[tuple[str, str], tuple[str, str]]]) -> Any:
+    tbl = doc.add_table(rows=len(pairs), cols=4)
     tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tbl.autofit = False
     _set_table_borders(tbl)
-    for i, h in enumerate(headers):
-        cell = tbl.rows[0].cells[i]
-        cell.width = widths[i]
-        _set_cell_bg(cell, HEX_PRIMARY)
-        _set_cell_padding(cell, 75, 75, 65, 65)
-        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=9, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-
-    for r_idx, d in enumerate(devices):
-        row = tbl.add_row()
-        vals = [
-            str(r_idx + 1),
-            d.get("device_name", ""),
-            d.get("ip") or d.get("bmc_ip") or "-",
-            d.get("device_type_label", ""),
-            d.get("model") or "-",
-            d.get("serial_number") or "-",
-            d.get("health_label", "未知"),
-        ]
-        for c_idx, v in enumerate(vals):
-            cell = row.cells[c_idx]
-            cell.width = widths[c_idx]
-            _set_cell_padding(cell, 65, 65, 65, 65)
+    for i, ((k1, v1), (k2, v2)) in enumerate(pairs):
+        row = tbl.rows[i]
+        _mark_cant_split(row)
+        vals = [(k1, True, HEX_LABEL_BG), (v1 or "-", False, ""), (k2, True, HEX_LABEL_BG), (v2 or "-", False, "")]
+        for ci, (txt, is_lbl, bg) in enumerate(vals):
+            cell = row.cells[ci]
+            if bg:
+                _set_cell_bg(cell, bg)
+            _set_cell_padding(cell, 52, 52, 75, 75)
             cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            if c_idx == 6:
-                bg, fg = STATUS_BADGE_COLORS.get(str(d.get("health_status", "unknown")), ("E2E8F0", "475569"))
-                _set_cell_bg(cell, bg)
-                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                rgb = RGBColor(int(fg[0:2], 16), int(fg[2:4], 16), int(fg[4:6], 16))
-                _set_run_font(cell.paragraphs[0].add_run(str(v)), size_pt=8.8, bold=True, color=rgb)
-            else:
-                if r_idx % 2 == 1:
-                    _set_cell_bg(cell, HEX_STRIPE)
-                if c_idx in (0, 3):
-                    cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                _set_run_font(cell.paragraphs[0].add_run(str(v)), size_pt=8.8, color=COLOR_TEXT)
-    return tbl._tbl
-
-
-def _create_device_summary_table(doc: Document, devices: list[dict[str, Any]]) -> Any:
-    headers = ["设备名称", "管理 IP", "类型", "厂家", "健康状态", "检查结论"]
-    widths = [Cm(3.0), Cm(2.5), Cm(1.8), Cm(2.1), Cm(1.7), Cm(5.7)]
-    tbl = doc.add_table(rows=1, cols=len(headers))
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tbl.autofit = False
-    _set_table_borders(tbl)
-    for i, h in enumerate(headers):
-        cell = tbl.rows[0].cells[i]
-        cell.width = widths[i]
-        _set_cell_bg(cell, HEX_PRIMARY)
-        _set_cell_padding(cell, 80, 80, 80, 80)
-        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=9, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-
-    for r_idx, d in enumerate(devices):
-        row = tbl.add_row()
-        vals = [
-            d.get("device_name", ""),
-            d.get("ip") or d.get("bmc_ip") or "-",
-            d.get("device_type_label", ""),
-            d.get("vendor") or "-",
-            d.get("health_label", "未知"),
-            d.get("summary", ""),
-        ]
-        for c_idx, v in enumerate(vals):
-            cell = row.cells[c_idx]
-            cell.width = widths[c_idx]
-            _set_cell_padding(cell, 65, 65, 75, 75)
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            if c_idx == 4:
-                bg, fg = STATUS_BADGE_COLORS.get(str(d.get("health_status", "unknown")), ("E2E8F0", "475569"))
-                _set_cell_bg(cell, bg)
-                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                rgb = RGBColor(int(fg[0:2], 16), int(fg[2:4], 16), int(fg[4:6], 16))
-                _set_run_font(cell.paragraphs[0].add_run(str(v)), size_pt=8.8, bold=True, color=rgb)
-            else:
-                if r_idx % 2 == 1:
-                    _set_cell_bg(cell, HEX_STRIPE)
-                _set_run_font(cell.paragraphs[0].add_run(str(v)), size_pt=8.6, color=COLOR_TEXT)
-    return tbl._tbl
-
-
-def _create_anomalies_table(doc: Document, anomalies: list[dict[str, Any]]) -> Any:
-    headers = ["级别", "设备名称", "IP", "异常项", "详细信息"]
-    widths = [Cm(1.4), Cm(2.8), Cm(2.5), Cm(3.4), Cm(6.7)]
-    tbl = doc.add_table(rows=1, cols=len(headers))
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    _set_table_borders(tbl)
-    for i, h in enumerate(headers):
-        cell = tbl.rows[0].cells[i]
-        cell.width = widths[i]
-        _set_cell_bg(cell, HEX_PRIMARY)
-        _set_cell_padding(cell, 75, 75, 75, 75)
-        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=9, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-
-    if not anomalies:
-        row = tbl.add_row()
-        merged = row.cells[0].merge(row.cells[-1])
-        merged.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_cell_padding(merged, 90, 90, 80, 80)
-        _set_run_font(merged.paragraphs[0].add_run("本次巡检未发现异常或告警项。"), size_pt=9.5, color=RGBColor(0x16, 0x65, 0x34))
-        return tbl._tbl
-
-    for r_idx, a in enumerate(anomalies[:60]):
-        row = tbl.add_row()
-        sev = str(a.get("severity", "warning"))
-        vals = [a.get("severity_label", sev), a.get("device_name", ""), a.get("ip", ""), a.get("item", ""), a.get("detail", "")]
-        for c_idx, v in enumerate(vals):
-            cell = row.cells[c_idx]
-            cell.width = widths[c_idx]
-            _set_cell_padding(cell, 60, 60, 70, 70)
-            if c_idx == 0:
-                bg, fg = STATUS_BADGE_COLORS.get(sev, ("FEF3C7", "92400E"))
-                _set_cell_bg(cell, bg)
-                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                rgb = RGBColor(int(fg[0:2], 16), int(fg[2:4], 16), int(fg[4:6], 16))
-                _set_run_font(cell.paragraphs[0].add_run(str(v)), size_pt=8.5, bold=True, color=rgb)
-            else:
-                if r_idx % 2 == 1:
-                    _set_cell_bg(cell, HEX_STRIPE)
-                _set_run_font(cell.paragraphs[0].add_run(str(v)), size_pt=8.3, color=COLOR_TEXT)
-    return tbl._tbl
-
-
-def _replace_marker_with_charts(doc: Document, anchor_p: Any, stats: dict[str, int], type_counts: dict[str, int]) -> None:
-    anchor_p.clear()
-    tbl = doc.add_table(rows=1, cols=2)
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    c0, c1 = tbl.rows[0].cells
-    c0.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-    c1.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-    c0.paragraphs[0].add_run().add_picture(_build_health_chart(stats), width=Cm(8.1))
-    c1.paragraphs[0].add_run().add_picture(_build_type_chart(type_counts), width=Cm(8.1))
-    _insert_element_after(anchor_p._p, tbl._tbl)
-
-
-def _replace_marker_with_recommendations(anchor_p: Any, recommendations: list[str]) -> None:
-    anchor_p.clear()
-    prev = anchor_p
-    for idx, rec in enumerate(recommendations, start=1):
-        p = _insert_paragraph_after(prev)
-        p.paragraph_format.space_after = Pt(4)
-        p.paragraph_format.line_spacing = 1.35
-        _set_run_font(p.add_run(f"{idx}. "), size_pt=10, bold=True, color=COLOR_ACCENT)
-        _set_run_font(p.add_run(rec), size_pt=10, color=COLOR_TEXT)
-        prev = p
-
-
-def _replace_marker_with_device_details(anchor_p: Any, devices: list[dict[str, Any]]) -> None:
-    anchor_p.clear()
-    prev = anchor_p
-    for d in devices:
-        title_p = _insert_paragraph_after(prev)
-        title_p.paragraph_format.space_before = Pt(8)
-        title_p.paragraph_format.space_after = Pt(3)
-        _set_run_font(
-            title_p.add_run(f"■ {d.get('device_name', '')}（{d.get('ip', '')}）  —  [{d.get('health_label', '未知')}]"),
-            size_pt=10.5,
-            bold=True,
-            color=COLOR_PRIMARY,
-        )
-        prev = title_p
-
-        meta_p = _insert_paragraph_after(prev)
-        meta_p.paragraph_format.space_after = Pt(2)
-        meta_text = (
-            f"类型：{d.get('device_type_label', '')}  |  厂家/型号：{d.get('vendor', '')} {d.get('model', '')}  |  "
-            f"序列号：{d.get('serial_number') or '-'}  |  位置：{d.get('location') or '-'}"
-        )
-        _set_run_font(meta_p.add_run(meta_text), size_pt=9, color=COLOR_MUTED)
-        prev = meta_p
-
-        sum_p = _insert_paragraph_after(prev)
-        sum_p.paragraph_format.space_after = Pt(2)
-        _set_run_font(sum_p.add_run("检查情况："), size_pt=9.5, bold=True, color=COLOR_TEXT)
-        _set_run_font(sum_p.add_run(str(d.get("summary", ""))), size_pt=9.5, color=COLOR_TEXT)
-        prev = sum_p
-
-        findings = d.get("findings") or []
-        if findings:
-            for f in findings[:8]:
-                fp = _insert_paragraph_after(prev)
-                fp.paragraph_format.left_indent = Cm(0.5)
-                fp.paragraph_format.space_after = Pt(1.5)
-                sev_lbl = "严重" if f["severity"] == "critical" else ("警告" if f["severity"] == "warning" else "提示")
-                sev_col = RGBColor(0x99, 0x1B, 0x1B) if f["severity"] == "critical" else RGBColor(0x92, 0x40, 0x0E)
-                _set_run_font(fp.add_run(f"• [{sev_lbl}] {f['item']}："), size_pt=9, bold=True, color=sev_col)
-                _set_run_font(fp.add_run(str(f["detail"])), size_pt=9, color=COLOR_TEXT)
-                prev = fp
-
-        recs = d.get("recommendations") or []
-        if recs:
-            rp = _insert_paragraph_after(prev)
-            rp.paragraph_format.space_after = Pt(4)
-            _set_run_font(rp.add_run("处置建议："), size_pt=9.2, bold=True, color=COLOR_ACCENT)
-            cleaned_recs = [str(r).strip().rstrip("。；;") for r in recs if str(r).strip()]
-            _set_run_font(rp.add_run("；".join(cleaned_recs) + ("。" if cleaned_recs else "")), size_pt=9.2, color=COLOR_TEXT)
-            prev = rp
+            col = CLR_TITLE if is_lbl else (_status_color(txt) if (k2 == "总体结论" and ci == 3) else CLR_TEXT)
+            _set_run_font(cell.paragraphs[0].add_run(txt), size_pt=8.2, bold=is_lbl or (k2 == "总体结论" and ci == 3), color=col)
+    _apply_fixed_table_widths(tbl, [2.7, 6.1, 2.7, 6.1])
+    _keep_rows_together(tbl)
+    return tbl
 
 
 def generate_word_report(analysis: dict[str, Any], output_path: Path, template_path: Path | None = None) -> Path:
-    """Fill Word report template with analysis data and save to output_path."""
-    tpl = template_path or WORD_TEMPLATE_FILE
-    if not tpl.exists():
-        generate_word_template(tpl)
+    """Generate clean, restrained 7-chapter delivery Word (.docx) inspection report."""
+    doc = Document()
+    customer_name = str(analysis.get("customer_name") or "")
+    org_name = str(analysis.get("org_name") or "IT 基础设施运维中心")
+    title = str(analysis.get("title") or f"{customer_name} 机房设备巡检报告")
+    # Delivery Word uses date only (no HH:MM:SS)
+    date_display = str(analysis.get("inspection_date_display") or analysis.get("inspection_date") or "")
+    inspector_name = str(analysis.get("inspector_name") or "运维工程师")
+    overall_status = str(analysis.get("overall_status") or "")
+    stats = analysis.get("stats") or {}
+    devices = analysis.get("devices") or []
+    anomalies = analysis.get("anomalies") or []
+    info_findings = analysis.get("info_findings") or []
+    cat_stats = analysis.get("category_stats") or []
 
-    doc = Document(str(tpl))
-    stats = analysis.get("stats", {})
-    mapping = {
-        "org_name": str(analysis.get("org_name", "IT 基础设施运维中心")),
-        "report_title": str(analysis.get("title", "机房设备巡检报告")),
-        "customer_name": str(analysis.get("customer_name", "")),
-        "inspection_date": str(analysis.get("inspection_date", "")),
-        "inspection_time": str(analysis.get("inspection_time", "")),
-        "overall_status": str(analysis.get("overall_status", "")),
-        "inspector_name": str(analysis.get("inspector_name", "运维工程师")),
-        "generated_at": str(analysis.get("generated_at", "")),
-        "total_devices": str(stats.get("total", 0)),
-        "healthy_count": str(stats.get("healthy", 0)),
-        "warning_count": str(stats.get("warning", 0)),
-        "critical_count": str(stats.get("critical", 0)),
-        "unknown_count": str(stats.get("unknown", 0)),
-        "executive_summary": str(analysis.get("executive_summary", "")),
-    }
+    _setup_page_and_headers(doc, f"{customer_name}  |  机房设备巡检报告")
+    _write_cover_page(doc, title, customer_name, date_display, overall_status, inspector_name, org_name)
 
-    # Replace placeholders in headers, footers, tables, and body paragraphs
-    for section in doc.sections:
-        for p in section.header.paragraphs:
-            _replace_in_paragraph(p, mapping)
-        for p in section.footer.paragraphs:
-            _replace_in_paragraph(p, mapping)
+    # 1. 巡检概况
+    _add_h1(doc, "1. 巡检概况")
+    for para in analysis.get("overview_paragraphs") or [str(analysis.get("executive_summary") or "")]:
+        if not para:
+            continue
+        p = doc.add_paragraph()
+        p.paragraph_format.space_after = Pt(4)
+        p.paragraph_format.line_spacing = 1.35
+        _set_run_font(p.add_run(para), size_pt=9.5, color=CLR_TEXT)
 
-    for tbl in doc.tables:
-        for row in tbl.rows:
-            for cell in row.cells:
-                for p in cell.paragraphs:
-                    _replace_in_paragraph(p, mapping)
+    _add_styled_table(
+        doc,
+        ["设备总数", "正常", "告警", "严重", "采集失败", "严重问题数", "告警问题数"],
+        [2.51, 2.51, 2.51, 2.51, 2.51, 2.52, 2.53],
+        [[
+            (str(stats.get("total", 0)), True, CLR_TITLE, WD_ALIGN_PARAGRAPH.CENTER),
+            (str(stats.get("healthy", 0)), True, _rgb(CLR_OK_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            (str(stats.get("warning", 0)), True, _rgb(CLR_WARN_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            (str(stats.get("critical", 0)), True, _rgb(CLR_CRIT_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            (str(stats.get("unknown", 0)), True, _rgb(CLR_FAIL_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            (str(stats.get("critical_issues", 0)), True, _rgb(CLR_CRIT_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            (str(stats.get("warning_issues", 0)), True, _rgb(CLR_WARN_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+        ]],
+        font_size=9.0,
+        pad_v=70,
+    )
 
-    markers_found: set[str] = set()
-    for p in list(doc.paragraphs):
-        txt = "".join(r.text for r in p.runs).strip()
-        if txt == "{{TABLE_DEVICE_LIST}}":
-            p.clear()
-            _insert_element_after(p._p, _create_device_list_table(doc, analysis.get("devices", [])))
-            markers_found.add("TABLE_DEVICE_LIST")
-        elif txt == "{{CHARTS_OVERVIEW}}":
-            _replace_marker_with_charts(doc, p, stats, analysis.get("type_counts", {}))
-            markers_found.add("CHARTS_OVERVIEW")
-        elif txt == "{{TABLE_DEVICE_SUMMARY}}":
-            p.clear()
-            _insert_element_after(p._p, _create_device_summary_table(doc, analysis.get("devices", [])))
-            markers_found.add("TABLE_DEVICE_SUMMARY")
-        elif txt == "{{TABLE_ANOMALIES}}":
-            p.clear()
-            _insert_element_after(p._p, _create_anomalies_table(doc, analysis.get("anomalies", [])))
-            markers_found.add("TABLE_ANOMALIES")
-        elif txt == "{{SECTION_RECOMMENDATIONS}}":
-            _replace_marker_with_recommendations(p, analysis.get("overall_recommendations", []))
-            markers_found.add("SECTION_RECOMMENDATIONS")
-        elif txt == "{{SECTION_DEVICE_DETAILS}}":
-            _replace_marker_with_device_details(p, analysis.get("devices", []))
-            markers_found.add("SECTION_DEVICE_DETAILS")
+    # Two side-by-side low-saturation charts
+    chart_sp = doc.add_paragraph()
+    chart_sp.paragraph_format.space_before = Pt(6)
+    chart_sp.paragraph_format.space_after = Pt(0)
+    c_tbl = doc.add_table(rows=1, cols=2)
+    c_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borderless(c_tbl)
+    c0, c1 = c_tbl.rows[0].cells[0], c_tbl.rows[0].cells[1]
+    c0.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    c1.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    c0.paragraphs[0].add_run().add_picture(_build_status_bar_chart(stats), width=Cm(8.6))
+    c1.paragraphs[0].add_run().add_picture(_build_category_bar_chart(cat_stats), width=Cm(8.6))
+    _apply_fixed_table_widths(c_tbl, [8.8, 8.8])
+
+    # 2. 设备清单（全量设备，最后一栏仅标 正常 / 异常）
+    _add_h1(doc, "2. 设备清单")
+    dev_rows = []
+    for idx, d in enumerate(devices, start=1):
+        st_lbl = "正常" if d.get("health_status") == "healthy" else "异常"
+        dev_rows.append([
+            (str(idx), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+            (str(d.get("device_name") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            (str(d.get("ip") or d.get("bmc_ip") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            (str(d.get("device_type_label") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+            (str(d.get("model") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            (str(d.get("serial_number") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            (st_lbl, True, _status_color(st_lbl), WD_ALIGN_PARAGRAPH.CENTER),
+        ])
+    _add_styled_table(
+        doc,
+        ["序号", "设备名称", "管理 IP", "类型", "型号", "序列号", "状态"],
+        [1.1, 3.3, 2.7, 1.9, 3.2, 3.9, 1.5],
+        dev_rows,
+        font_size=8.2,
+    )
+
+    # 3. 问题汇总与处理建议
+    _add_h1(doc, "3. 问题汇总与处理建议")
+    if not anomalies:
+        p = doc.add_paragraph()
+        _set_run_font(p.add_run("本次巡检未发现严重或告警级别问题。"), size_pt=9.2, color=_rgb(CLR_OK_HEX))
+    else:
+        a_rows = []
+        for idx, a in enumerate(anomalies[:100], start=1):
+            sev_lbl = str(a.get("severity_label") or "告警")
+            a_rows.append([
+                (str(idx), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                (sev_lbl, True, _status_color(sev_lbl), WD_ALIGN_PARAGRAPH.CENTER),
+                (f"{a.get('device_name', '-')}\n{a.get('ip', '-')}", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(a.get("category_title") or a.get("item") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                (str(a.get("component") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(a.get("detail") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(a.get("suggestion") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            ])
+        _add_styled_table(
+            doc,
+            ["序号", "级别", "设备 / IP", "巡检项", "部件", "问题描述", "处理建议"],
+            [0.95, 1.1, 2.65, 1.75, 2.0, 4.75, 4.4],
+            a_rows,
+            font_size=7.9,
+            pad_v=48,
+            pad_h=60,
+        )
+
+    if info_findings:
+        _add_sublabel(doc, "需关注的历史日志 / 提示项（当前整机健康 OK，不计入异常统计）")
+        i_rows = []
+        for idx, f in enumerate(info_findings[:60], start=1):
+            i_rows.append([
+                (str(idx), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                ("关注", True, _rgb(CLR_INFO_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+                (f"{f.get('device_name', '-')}\n{f.get('ip', '-')}", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(f.get("category_title") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                (str(f.get("component") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(f.get("detail") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(f.get("suggestion") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            ])
+        _add_styled_table(
+            doc,
+            ["序号", "级别", "设备 / IP", "巡检项", "部件", "事件说明", "建议"],
+            [0.95, 1.1, 2.65, 1.75, 2.0, 4.75, 4.4],
+            i_rows,
+            font_size=7.9,
+            pad_v=48,
+            pad_h=60,
+        )
+
+    # 4. 问题分类统计
+    _add_h1(doc, "4. 问题分类统计")
+    if not cat_stats:
+        p = doc.add_paragraph()
+        _set_run_font(p.add_run("无异常分类统计。"), size_pt=9.2, color=CLR_MUTED)
+    else:
+        c_rows = [
+            [
+                (str(c["title"]), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(c["critical"]), c["critical"] > 0, _rgb(CLR_CRIT_HEX) if c["critical"] > 0 else CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                (str(c["warning"]), c["warning"] > 0, _rgb(CLR_WARN_HEX) if c["warning"] > 0 else CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                (str(c["total"]), True, CLR_TITLE, WD_ALIGN_PARAGRAPH.CENTER),
+            ]
+            for c in cat_stats
+        ]
+        _add_styled_table(doc, ["巡检项", "严重", "告警", "合计"], [6.8, 3.6, 3.6, 3.6], c_rows, font_size=8.6)
+
+    # 5. 设备巡检明细（每台独立小节）
+    _add_h1(doc, "5. 设备巡检明细")
+    for idx, d in enumerate(devices, start=1):
+        hw = d.get("hardware_info") or {}
+        list_st = "正常" if d.get("health_status") == "healthy" else "异常"
+        _add_h2(doc, f"5.{idx} {d.get('device_name') or '-'}（{d.get('ip') or d.get('bmc_ip') or '-'}）— {list_st}")
+
+        _add_sublabel(doc, "基本与硬件配置")
+        vendor_model = f"{d.get('vendor', '')} {d.get('model', '')}".strip() or "-"
+        # No device generation / collection protocol / inspection duration per spec
+        _write_kv_table(doc, [
+            (("设备名称", str(d.get("device_name") or "-")), ("管理 IP", str(d.get("ip") or d.get("bmc_ip") or "-"))),
+            (("设备类型", str(d.get("device_type_label") or "-")), ("总体结论", str(d.get("health_label") or "未知"))),
+            (("厂商 / 型号", vendor_model), ("序列号 / 服务编号", str(d.get("serial_number") or "-"))),
+            (("机房位置", str(d.get("location") or "-")), ("主机名", str(hw.get("hostname") or "-"))),
+            (("BIOS 版本", str(hw.get("bios_version") or "-")), ("BMC 固件", str(hw.get("bmc_version") or "-"))),
+            (("电源状态", str(hw.get("power_state") or "-")), ("功耗", str(hw.get("power_watts") or "-"))),
+            (("CPU 配置", str(hw.get("cpu_summary") or "-")), ("内存容量", str(hw.get("memory_summary") or "-"))),
+            (("RAID 卡型号", str(hw.get("raid_summary") or "-")), ("磁盘汇总", str(hw.get("disk_summary") or "-"))),
+        ])
+
+        pools = d.get("pools") or []
+        if pools:
+            _add_sublabel(doc, "存储池 / RAID 组明细")
+            pl_rows = [
+                [
+                    (str(pl.get("name") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (str(pl.get("raid") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(pl.get("total") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(pl.get("used") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(pl.get("free") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(pl.get("used_pct") or "-"), False, _status_color(pl.get("status", "")), WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(pl.get("sub_or_drr") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(pl.get("status") or "-"), False, _status_color(pl.get("status", "")), WD_ALIGN_PARAGRAPH.CENTER),
+                ]
+                for pl in pools
+            ]
+            _add_styled_table(
+                doc,
+                ["池 / RAID 组名称", "类型 / RAID", "总容量", "已用", "剩余", "使用率", "订阅/缩减比", "状态"],
+                [3.6, 2.0, 2.0, 2.0, 2.0, 1.8, 2.5, 1.7],
+                pl_rows,
+                font_size=7.9,
+                pad_v=42,
+                pad_h=50,
+            )
+
+        drives = d.get("drives") or []
+        if drives:
+            _add_sublabel(doc, "硬盘列表")
+            dr_rows = [
+                [
+                    (str(dr.get("name") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (str(dr.get("media_proto") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(dr.get("capacity") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(dr.get("model_sn") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (str(dr.get("status") or "-"), False, _status_color(dr.get("status", "")), WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(dr.get("predicted") or "-"), False, _rgb(CLR_CRIT_HEX) if dr.get("predicted") == "是" else CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(dr.get("ssd_health") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                ]
+                for dr in drives
+            ]
+            _add_styled_table(
+                doc,
+                ["槽位 / 名称", "类型", "容量", "型号 / 序列号", "状态", "预故障", "SSD 健康度"],
+                [2.6, 2.1, 1.8, 5.5, 1.7, 1.7, 2.2],
+                dr_rows,
+                font_size=7.9,
+                pad_v=42,
+                pad_h=55,
+            )
+
+        _add_sublabel(doc, "巡检内容与结果")
+        check_items = d.get("check_items") or []
+        if d.get("run_status") in {"failed", "skipped"} and not check_items:
+            _add_styled_table(
+                doc,
+                ["结果", "异常原因与处理建议"],
+                [2.2, 15.4],
+                [[
+                    ("采集失败", True, _rgb(CLR_FAIL_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+                    (f"原因：{d.get('run_error') or '未能完成有效采集'}\n处理建议：检查管理网连通性、443/623/22 端口、账号密码及带外服务状态。", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                ]],
+                font_size=8.1,
+            )
         else:
-            _replace_in_paragraph(p, mapping)
+            ci_rows = []
+            for ci in check_items:
+                detail = str(ci.get("issue_text") or "-")
+                if ci.get("suggest_text") and ci["suggest_text"] != "-":
+                    detail = f"{detail}\n处理建议：{ci['suggest_text']}"
+                st_lbl = str(ci.get("status_label") or "-")
+                ci_rows.append([
+                    (str(ci.get("title") or "-"), False, CLR_TITLE, WD_ALIGN_PARAGRAPH.LEFT),
+                    (str(ci.get("content") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (st_lbl, True, _status_color(st_lbl), WD_ALIGN_PARAGRAPH.CENTER),
+                    (detail, False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                ])
+            if ci_rows:
+                _add_styled_table(
+                    doc,
+                    ["巡检项", "巡检内容", "结果", "异常说明与处理建议"],
+                    [2.5, 4.7, 1.5, 8.9],
+                    ci_rows,
+                    font_size=8.0,
+                    pad_v=46,
+                    pad_h=60,
+                )
 
-    # Graceful fallback if user uploaded a custom .docx without section markers
-    if "TABLE_DEVICE_LIST" not in markers_found:
-        h = doc.add_paragraph()
-        _set_run_font(h.add_run("巡检设备列表"), size_pt=13, bold=True, color=COLOR_PRIMARY)
-        _create_device_list_table(doc, analysis.get("devices", []))
-    if "TABLE_DEVICE_SUMMARY" not in markers_found:
-        h = doc.add_paragraph()
-        _set_run_font(h.add_run("设备检查结论汇总"), size_pt=13, bold=True, color=COLOR_PRIMARY)
-        _create_device_summary_table(doc, analysis.get("devices", []))
-    if "TABLE_ANOMALIES" not in markers_found:
-        h = doc.add_paragraph()
-        _set_run_font(h.add_run("异常与告警清单"), size_pt=13, bold=True, color=COLOR_PRIMARY)
-        _create_anomalies_table(doc, analysis.get("anomalies", []))
+    # 6. 巡检项状态矩阵（纯文字，无 Emoji，交付版不显示底部图例说明）
+    matrix_cats = analysis.get("matrix_categories") or []
+    if matrix_cats and devices:
+        _add_h1(doc, "6. 巡检项状态矩阵")
+        ip_col_w = 3.0
+        col_w = (CONTENT_WIDTH_CM - ip_col_w) / len(matrix_cats)
+        headers = ["管理 IP", *[c["title"] for c in matrix_cats]]
+        widths = [ip_col_w, *[col_w for _ in matrix_cats]]
+        m_rows = []
+        for d in devices:
+            st_map = {ci["key"]: ci["status_label"] for ci in (d.get("check_items") or [])}
+            row_cells = [(str(d.get("ip") or d.get("bmc_ip") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT)]
+            for c in matrix_cats:
+                val = st_map.get(c["key"], "-")
+                row_cells.append((val, val in {"严重", "告警", "失败"}, _status_color(val), WD_ALIGN_PARAGRAPH.CENTER))
+            m_rows.append(row_cells)
+        _add_styled_table(doc, headers, widths, m_rows, font_size=7.9, pad_v=45, pad_h=45)
+
+    # 7. 采集失败明细（仅在有失败项时显示）
+    failed_devs = [d for d in devices if d.get("run_status") in {"failed", "skipped"}]
+    if failed_devs:
+        _add_h1(doc, "7. 采集失败明细")
+        f_rows = [
+            [
+                (f"{d.get('device_name', '-')} ({d.get('ip') or d.get('bmc_ip') or '-'})", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                (str(d.get("run_error") or d.get("summary") or "未能完成数据采集"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+            ]
+            for d in failed_devs
+        ]
+        _add_styled_table(doc, ["设备", "失败原因"], [5.8, 11.8], f_rows, font_size=8.2)
+
+    # 落款（交付版不显示底部归档/合并尾注）
+    sign_rule = doc.add_paragraph()
+    sign_rule.paragraph_format.space_before = Pt(20)
+    sign_rule.paragraph_format.space_after = Pt(8)
+    sign_rule._p.get_or_add_pPr().append(
+        parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="4" w:space="1" w:color="{HEX_LINE}"/></w:pBdr>')
+    )
+    sign_p = doc.add_paragraph()
+    sign_p.paragraph_format.space_after = Pt(4)
+    sign_date = str(analysis.get("inspection_date") or "")
+    _set_run_font(sign_p.add_run(f"巡检人：________________　复核人：________________　日期：{sign_date}"), size_pt=9.5, color=CLR_TEXT)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_path))
     return output_path
+
+
+def generate_word_template(output_path: Path | None = None) -> Path:
+    """Create a clean, restrained Word (.docx) reference template matching delivery report style."""
+    target = output_path or WORD_TEMPLATE_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    doc = Document()
+    _setup_page_and_headers(doc, "{{org_name}}  |  机房设备巡检报告")
+    _write_cover_page(doc, "{{report_title}}", "{{customer_name}}", "{{inspection_date}}", "{{overall_status}}", "{{inspector_name}}", "{{org_name}}")
+    _add_h1(doc, "1. 巡检概况")
+    p = doc.add_paragraph()
+    _set_run_font(p.add_run("{{executive_summary}}"), size_pt=9.5, color=CLR_TEXT)
+    _add_h1(doc, "2. 设备清单")
+    _set_run_font(doc.add_paragraph().add_run("{{TABLE_DEVICE_LIST}}"), size_pt=9.0, color=CLR_MUTED)
+    _add_h1(doc, "3. 问题汇总与处理建议")
+    _set_run_font(doc.add_paragraph().add_run("{{TABLE_ANOMALIES}}"), size_pt=9.0, color=CLR_MUTED)
+    _add_h1(doc, "4. 维护建议")
+    _set_run_font(doc.add_paragraph().add_run("{{SECTION_RECOMMENDATIONS}}"), size_pt=9.0, color=CLR_MUTED)
+    _add_h1(doc, "5. 设备巡检明细")
+    _set_run_font(doc.add_paragraph().add_run("{{SECTION_DEVICE_DETAILS}}"), size_pt=9.0, color=CLR_MUTED)
+    doc.save(str(target))
+    return target
 
 
 _TYPE_ORDER = ["server", "storage", "switch", "virtualization", "other"]
@@ -724,239 +908,6 @@ _MANUAL_CHECKLIST_BY_TYPE: dict[str, list[tuple[str, str]]] = {
 }
 
 
-def _create_manual_device_list_table(doc: Document, devices: list[dict[str, Any]]) -> Any:
-    """Chapter 1.1 device inventory table grouped by category, every device marked 健康."""
-    headers = ["序号", "设备名称", "BMC / 管理 IP", "类型", "型号", "序列号", "是否健康"]
-    widths = [Cm(1.1), Cm(3.1), Cm(2.5), Cm(1.8), Cm(3.0), Cm(3.4), Cm(1.9)]
-    tbl = doc.add_table(rows=1, cols=len(headers))
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tbl.autofit = False
-    _set_table_borders(tbl)
-    for i, h in enumerate(headers):
-        cell = tbl.rows[0].cells[i]
-        cell.width = widths[i]
-        _set_cell_bg(cell, HEX_PRIMARY)
-        _set_cell_padding(cell, 75, 75, 65, 65)
-        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=9, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-
-    if not devices:
-        row = tbl.add_row()
-        merged = row.cells[0].merge(row.cells[-1])
-        merged.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_cell_padding(merged, 90, 90, 80, 80)
-        _set_run_font(merged.paragraphs[0].add_run("当前客户暂未录入设备，可在此手工补充。"), size_pt=9, color=COLOR_MUTED)
-        return tbl._tbl
-
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for d in devices:
-        dt = str(d.get("device_type") or "other")
-        if dt not in _TYPE_CN:
-            dt = "other"
-        grouped.setdefault(dt, []).append(d)
-
-    seq = 0
-    bg_ok, fg_ok = STATUS_BADGE_COLORS["healthy"]
-    rgb_ok = RGBColor(int(fg_ok[0:2], 16), int(fg_ok[2:4], 16), int(fg_ok[4:6], 16))
-
-    for dt in _TYPE_ORDER:
-        items = grouped.get(dt)
-        if not items:
-            continue
-        items_sorted = sorted(items, key=lambda x: str(x.get("name") or ""))
-        cat_row = tbl.add_row()
-        merged = cat_row.cells[0].merge(cat_row.cells[-1])
-        _set_cell_bg(merged, "E2E8F0")
-        _set_cell_padding(merged, 60, 60, 80, 80)
-        _set_run_font(merged.paragraphs[0].add_run(f"{_TYPE_CN[dt]}（共 {len(items_sorted)} 台）"), size_pt=9, bold=True, color=COLOR_PRIMARY)
-
-        for local_idx, d in enumerate(items_sorted):
-            seq += 1
-            row = tbl.add_row()
-            addr = str(d.get("bmc_ip") or d.get("ip") or "").strip() or "-"
-            vals = [
-                str(seq),
-                str(d.get("name") or "-"),
-                addr,
-                _TYPE_CN[dt],
-                str(d.get("model") or "-"),
-                str(d.get("serial_number") or "-"),
-                "健康",
-            ]
-            for c_idx, v in enumerate(vals):
-                cell = row.cells[c_idx]
-                cell.width = widths[c_idx]
-                _set_cell_padding(cell, 65, 65, 65, 65)
-                cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-                if c_idx == 6:
-                    _set_cell_bg(cell, bg_ok)
-                    cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    _set_run_font(cell.paragraphs[0].add_run(v), size_pt=8.8, bold=True, color=rgb_ok)
-                else:
-                    if local_idx % 2 == 1:
-                        _set_cell_bg(cell, HEX_STRIPE)
-                    if c_idx in (0, 3):
-                        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                    _set_run_font(cell.paragraphs[0].add_run(v), size_pt=8.8, color=COLOR_TEXT)
-    return tbl._tbl
-
-
-def _set_row_height(row: Any, height_cm: float = 0.72) -> None:
-    trPr = row._tr.get_or_add_trPr()
-    trHeight = OxmlElement("w:trHeight")
-    trHeight.set(qn("w:val"), str(int(height_cm * 567)))
-    trHeight.set(qn("w:hRule"), "atLeast")
-    trPr.append(trHeight)
-
-
-def _create_blank_table(doc: Document, headers: list[str], widths: list[Any], blank_rows: int = 3) -> Any:
-    tbl = doc.add_table(rows=1, cols=len(headers))
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tbl.autofit = False
-    _set_table_borders(tbl)
-    for i, h in enumerate(headers):
-        cell = tbl.rows[0].cells[i]
-        cell.width = widths[i]
-        _set_cell_bg(cell, HEX_PRIMARY)
-        _set_cell_padding(cell, 75, 75, 75, 75)
-        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=9, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-    for _ in range(blank_rows):
-        row = tbl.add_row()
-        _set_row_height(row, 0.75)
-        for c_idx in range(len(headers)):
-            cell = row.cells[c_idx]
-            cell.width = widths[c_idx]
-            _set_cell_padding(cell, 65, 65, 70, 70)
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            _set_run_font(cell.paragraphs[0].add_run(""), size_pt=8.8, color=COLOR_TEXT)
-    return tbl._tbl
-
-
-def _build_manual_checklist_table(
-    doc: Document,
-    checklist: list[tuple[str, str]],
-    headers: list[str],
-    widths: list[Any],
-    rgb_ok: RGBColor,
-    bg_ok: str,
-) -> Any:
-    tbl = doc.add_table(rows=1, cols=len(headers))
-    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-    tbl.autofit = False
-    _set_table_borders(tbl)
-    hdr_trPr = tbl.rows[0]._tr.get_or_add_trPr()
-    hdr_trPr.append(OxmlElement("w:tblHeader"))
-    hdr_trPr.append(OxmlElement("w:cantSplit"))
-    for i, h in enumerate(headers):
-        cell = tbl.rows[0].cells[i]
-        cell.width = widths[i]
-        _set_cell_bg(cell, HEX_PRIMARY)
-        _set_cell_padding(cell, 48, 48, 60, 60)
-        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=8.5, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-
-    for r_idx, (item_name, item_desc) in enumerate(checklist):
-        row = tbl.add_row()
-        row._tr.get_or_add_trPr().append(OxmlElement("w:cantSplit"))
-        vals = [str(r_idx + 1), item_name, item_desc, "正常", ""]
-        for c_idx, v in enumerate(vals):
-            cell = row.cells[c_idx]
-            cell.width = widths[c_idx]
-            _set_cell_padding(cell, 40, 40, 60, 60)
-            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            if c_idx == 3:
-                _set_cell_bg(cell, bg_ok)
-                cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                _set_run_font(cell.paragraphs[0].add_run(v), size_pt=8.4, bold=True, color=rgb_ok)
-            else:
-                if r_idx % 2 == 1:
-                    _set_cell_bg(cell, HEX_STRIPE)
-                if c_idx == 0:
-                    cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
-                _set_run_font(cell.paragraphs[0].add_run(v), size_pt=8.4, bold=(c_idx == 1), color=COLOR_TEXT)
-    return tbl._tbl
-
-
-def _replace_marker_with_manual_details(doc: Document, anchor_p: Any, devices: list[dict[str, Any]]) -> None:
-    """Chapter 5 grouped by device type, with an independent subsection + checklist table per device."""
-    anchor_p.clear()
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for d in devices:
-        dt = str(d.get("device_type") or "other")
-        if dt not in _TYPE_CN:
-            dt = "other"
-        grouped.setdefault(dt, []).append(d)
-
-    active_types = [dt for dt in _TYPE_ORDER if grouped.get(dt)]
-    if not active_types:
-        active_types = ["server", "storage", "switch"]
-
-    bg_ok, fg_ok = STATUS_BADGE_COLORS["healthy"]
-    rgb_ok = RGBColor(int(fg_ok[0:2], 16), int(fg_ok[2:4], 16), int(fg_ok[4:6], 16))
-    headers = ["序号", "巡检项", "检查内容", "巡检结果", "备注"]
-    widths = [Cm(1.0), Cm(3.4), Cm(6.9), Cm(1.8), Cm(3.7)]
-
-    prev: Any = anchor_p._p
-    for sec_idx, dt in enumerate(active_types, start=1):
-        dev_list = sorted(grouped.get(dt, []), key=lambda x: str(x.get("name") or ""))
-        checklist = _MANUAL_CHECKLIST_BY_TYPE.get(dt, _MANUAL_CHECKLIST_BY_TYPE["other"])
-
-        group_h = doc.add_paragraph()
-        group_h.paragraph_format.space_before = Pt(12)
-        group_h.paragraph_format.space_after = Pt(4)
-        group_h.paragraph_format.keep_with_next = True
-        cnt_txt = f"（共 {len(dev_list)} 台）" if dev_list else ""
-        _set_run_font(group_h.add_run(f"5.{sec_idx} {_TYPE_CN[dt]}{cnt_txt}"), size_pt=12, bold=True, color=COLOR_PRIMARY)
-        _insert_element_after(prev, group_h._p)
-        prev = group_h._p
-
-        if not dev_list:
-            tbl_el = _build_manual_checklist_table(doc, checklist, headers, widths, rgb_ok, bg_ok)
-            _insert_element_after(prev, tbl_el)
-            prev = tbl_el
-            continue
-
-        for dev_idx, d in enumerate(dev_list, start=1):
-            d_name = str(d.get("name") or f"{_TYPE_CN[dt]}-{dev_idx}")
-            d_addr = str(d.get("bmc_ip") or d.get("ip") or "").strip() or "待填写"
-            d_vendor = str(d.get("vendor") or "-")
-            d_model = str(d.get("model") or "-")
-            d_sn = str(d.get("serial_number") or "-")
-            d_loc = str(d.get("location") or "-")
-
-            dev_h = doc.add_paragraph()
-            dev_h.paragraph_format.space_before = Pt(8)
-            dev_h.paragraph_format.space_after = Pt(1.5)
-            dev_h.paragraph_format.keep_with_next = True
-            _set_run_font(
-                dev_h.add_run(f"5.{sec_idx}.{dev_idx} {d_name}（{d_addr}）"),
-                size_pt=10.2,
-                bold=True,
-                color=COLOR_PRIMARY,
-            )
-            _insert_element_after(prev, dev_h._p)
-            prev = dev_h._p
-
-            meta_p = doc.add_paragraph()
-            meta_p.paragraph_format.space_after = Pt(3)
-            meta_p.paragraph_format.keep_with_next = True
-            _set_run_font(
-                meta_p.add_run(f"厂家：{d_vendor}  |  型号：{d_model}  |  序列号：{d_sn}  |  位置：{d_loc}"),
-                size_pt=8.4,
-                color=COLOR_MUTED,
-            )
-            _insert_element_after(prev, meta_p._p)
-            prev = meta_p._p
-
-            tbl_el = _build_manual_checklist_table(doc, checklist, headers, widths, rgb_ok, bg_ok)
-            _insert_element_after(prev, tbl_el)
-            prev = tbl_el
-
-
 def generate_manual_template_report(
     customer_name: str,
     devices: list[dict[str, Any]],
@@ -967,98 +918,183 @@ def generate_manual_template_report(
     report_title: str = "",
     template_path: Path | None = None,
 ) -> bytes:
-    """Build a ready-to-edit manual inspection Word (.docx) matching the auto report style."""
+    """Build a ready-to-edit manual inspection Word (.docx) using the clean restrained layout."""
     from datetime import datetime
 
-    now = datetime.now()
-    date_str = inspection_date.strip() or now.strftime("%Y-%m-%d")
-    time_str = now.strftime("%H:%M")
-    gen_at = now.strftime("%Y-%m-%d %H:%M:%S")
+    date_str = inspection_date.strip() or datetime.now().strftime("%Y-%m-%d")
     title = report_title.strip() or f"{customer_name} 机房设备巡检报告"
 
     type_counts: dict[str, int] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for d in devices:
         dt = str(d.get("device_type") or "other")
-        lbl = _TYPE_CN.get(dt, "其他设备")
+        if dt not in _TYPE_CN:
+            dt = "other"
+        grouped.setdefault(dt, []).append(d)
+        lbl = _TYPE_CN[dt]
         type_counts[lbl] = type_counts.get(lbl, 0) + 1
 
     total = len(devices)
     stats = {"total": total, "healthy": total, "warning": 0, "critical": 0, "unknown": 0}
     breakdown = "、".join(f"{k} {v} 台" for k, v in type_counts.items())
-    if total:
-        exec_sum = f"本次共对「{customer_name}」机房的 {total} 台设备（{breakdown}）进行了例行巡检，全部设备运行状态正常，未发现硬件故障或异常告警。"
+    exec_sum = (
+        f"本次于 {date_str} 对「{customer_name}」机房的 {total} 台设备（{breakdown}）开展了例行巡检，全部设备运行状态正常，未发现硬件故障或异常告警。"
+        if total
+        else f"本次于 {date_str} 对「{customer_name}」机房设备开展了例行巡检，全部设备运行状态正常，未发现硬件故障或异常告警。"
+    )
+
+    doc = Document()
+    _setup_page_and_headers(doc, f"{customer_name}  |  机房设备巡检报告")
+    _write_cover_page(doc, title, customer_name, date_str, "运行正常", inspector_name, org_name)
+
+    _add_h1(doc, "1. 巡检概况")
+    p = doc.add_paragraph()
+    p.paragraph_format.line_spacing = 1.35
+    _set_run_font(p.add_run(exec_sum), size_pt=9.5, color=CLR_TEXT)
+    _add_styled_table(
+        doc,
+        ["设备总数", "正常", "告警", "严重", "采集失败", "严重问题数", "告警问题数"],
+        [2.51, 2.51, 2.51, 2.51, 2.51, 2.52, 2.53],
+        [[
+            (str(total), True, CLR_TITLE, WD_ALIGN_PARAGRAPH.CENTER),
+            (str(total), True, _rgb(CLR_OK_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            ("0", True, _rgb(CLR_WARN_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            ("0", True, _rgb(CLR_CRIT_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            ("0", True, _rgb(CLR_FAIL_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            ("0", True, _rgb(CLR_CRIT_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+            ("0", True, _rgb(CLR_WARN_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+        ]],
+        font_size=9.0,
+    )
+
+    chart_sp = doc.add_paragraph()
+    chart_sp.paragraph_format.space_before = Pt(6)
+    c_tbl = doc.add_table(rows=1, cols=2)
+    c_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borderless(c_tbl)
+    c_tbl.rows[0].cells[0].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    c_tbl.rows[0].cells[1].paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    c_tbl.rows[0].cells[0].paragraphs[0].add_run().add_picture(_build_status_bar_chart(stats), width=Cm(8.6))
+    c_tbl.rows[0].cells[1].paragraphs[0].add_run().add_picture(_build_category_bar_chart([]), width=Cm(8.6))
+    _apply_fixed_table_widths(c_tbl, [8.8, 8.8])
+
+    _add_h1(doc, "2. 设备清单")
+    tbl = doc.add_table(rows=1, cols=7)
+    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    _set_table_borders(tbl)
+    _mark_header_row(tbl.rows[0])
+    dl_headers = ["序号", "设备名称", "BMC / 管理 IP", "类型", "型号", "序列号", "状态"]
+    dl_widths = [1.1, 3.3, 2.7, 1.9, 3.2, 3.9, 1.5]
+    for i, h in enumerate(dl_headers):
+        cell = tbl.rows[0].cells[i]
+        _set_cell_bg(cell, HEX_HDR_BG)
+        _set_cell_padding(cell, 65, 65, 70, 70)
+        cell.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _set_run_font(cell.paragraphs[0].add_run(h), size_pt=8.3, bold=True, color=CLR_TITLE)
+    if not devices:
+        row = tbl.add_row()
+        merged = row.cells[0].merge(row.cells[-1])
+        merged.paragraphs[0].alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _set_run_font(merged.paragraphs[0].add_run("当前客户暂未录入设备，可在此手工补充。"), size_pt=8.5, color=CLR_MUTED)
     else:
-        exec_sum = f"本次对「{customer_name}」机房设备进行了例行巡检，全部设备运行状态正常，未发现硬件故障或异常告警。"
+        seq = 0
+        for dt in _TYPE_ORDER:
+            items = grouped.get(dt)
+            if not items:
+                continue
+            items_sorted = sorted(items, key=lambda x: str(x.get("name") or ""))
+            cat_row = tbl.add_row()
+            _mark_cant_split(cat_row)
+            merged = cat_row.cells[0].merge(cat_row.cells[-1])
+            _set_cell_bg(merged, HEX_LABEL_BG)
+            _set_cell_padding(merged, 48, 48, 75, 75)
+            _set_run_font(merged.paragraphs[0].add_run(f"{_TYPE_CN[dt]}（共 {len(items_sorted)} 台）"), size_pt=8.4, bold=True, color=CLR_TITLE)
+            for d in items_sorted:
+                seq += 1
+                row = tbl.add_row()
+                _mark_cant_split(row)
+                addr = str(d.get("bmc_ip") or d.get("ip") or "").strip() or "-"
+                vals = [
+                    (str(seq), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(d.get("name") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (addr, False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (_TYPE_CN[dt], False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (str(d.get("model") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    (str(d.get("serial_number") or "-"), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    ("正常", True, _rgb(CLR_OK_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+                ]
+                for ci, (txt, bld, clr, aln) in enumerate(vals):
+                    c = row.cells[ci]
+                    _set_cell_padding(c, 50, 50, 70, 70)
+                    c.paragraphs[0].alignment = aln
+                    _set_run_font(c.paragraphs[0].add_run(txt), size_pt=8.2, bold=bld, color=clr)
+    _apply_fixed_table_widths(tbl, dl_widths)
 
-    tpl = template_path or WORD_TEMPLATE_FILE
-    if not tpl.exists():
-        generate_word_template(tpl)
+    _add_h1(doc, "3. 问题汇总与处理建议")
+    _add_styled_table(
+        doc,
+        ["序号", "级别", "设备 / IP", "巡检项", "部件", "问题描述", "处理建议"],
+        [0.95, 1.1, 2.65, 1.75, 2.0, 4.75, 4.4],
+        [[("", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT) for _ in range(7)] for _ in range(3)],
+        font_size=8.2,
+        pad_v=110,
+    )
 
-    doc = Document(str(tpl))
-    mapping = {
-        "org_name": org_name,
-        "report_title": title,
-        "customer_name": customer_name,
-        "inspection_date": date_str,
-        "inspection_time": time_str,
-        "overall_status": "运行正常",
-        "inspector_name": inspector_name,
-        "generated_at": gen_at,
-        "total_devices": str(total),
-        "healthy_count": str(total),
-        "warning_count": "0",
-        "critical_count": "0",
-        "unknown_count": "0",
-        "executive_summary": exec_sum,
-    }
+    _add_h1(doc, "4. 维护与处理建议")
+    p_rec = doc.add_paragraph()
+    _set_run_font(p_rec.add_run("各设备运行状态正常，建议保持常规巡检周期并持续关注硬件健康与固件版本。"), size_pt=9.2, color=CLR_TEXT)
 
-    for section in doc.sections:
-        for p in section.header.paragraphs:
-            _replace_in_paragraph(p, mapping)
-        for p in section.footer.paragraphs:
-            _replace_in_paragraph(p, mapping)
-
-    for tbl in doc.tables:
-        for row in tbl.rows:
-            for cell in row.cells:
-                for p in cell.paragraphs:
-                    _replace_in_paragraph(p, mapping)
-
-    for p in list(doc.paragraphs):
-        txt = "".join(r.text for r in p.runs).strip()
-        if txt == "{{TABLE_DEVICE_LIST}}":
-            p.clear()
-            _insert_element_after(p._p, _create_manual_device_list_table(doc, devices))
-        elif txt == "{{CHARTS_OVERVIEW}}":
-            _replace_marker_with_charts(doc, p, stats, type_counts or {"暂无设备": 0})
-        elif txt == "{{TABLE_DEVICE_SUMMARY}}":
-            p.clear()
-            _insert_element_after(
-                p._p,
-                _create_blank_table(
-                    doc,
-                    ["设备名称", "管理 IP", "类型", "厂家", "健康状态", "检查结论"],
-                    [Cm(3.0), Cm(2.5), Cm(1.8), Cm(2.1), Cm(1.7), Cm(5.7)],
-                    blank_rows=3,
-                ),
+    _add_h1(doc, "5. 设备巡检明细")
+    active_types = [dt for dt in _TYPE_ORDER if grouped.get(dt)] or ["server", "storage", "switch"]
+    for sec_idx, dt in enumerate(active_types, start=1):
+        dev_list = sorted(grouped.get(dt, []), key=lambda x: str(x.get("name") or ""))
+        checklist = _MANUAL_CHECKLIST_BY_TYPE.get(dt, _MANUAL_CHECKLIST_BY_TYPE["other"])
+        cnt_txt = f"（共 {len(dev_list)} 台）" if dev_list else ""
+        _add_h2(doc, f"5.{sec_idx} {_TYPE_CN[dt]}{cnt_txt}")
+        if not dev_list:
+            rows = [
+                [
+                    (str(i), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (nm, True, CLR_TITLE, WD_ALIGN_PARAGRAPH.LEFT),
+                    (desc, False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    ("正常", True, _rgb(CLR_OK_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+                    ("", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                ]
+                for i, (nm, desc) in enumerate(checklist, start=1)
+            ]
+            _add_styled_table(doc, ["序号", "巡检项", "检查内容", "巡检结果", "备注"], [1.0, 3.6, 7.5, 1.7, 3.8], rows, font_size=8.1, pad_v=40)
+            continue
+        for dev_idx, d in enumerate(dev_list, start=1):
+            d_addr = str(d.get("bmc_ip") or d.get("ip") or "").strip() or "待填写"
+            _add_sublabel(doc, f"5.{sec_idx}.{dev_idx} {d.get('name') or '-'}（{d_addr}）")
+            mp = doc.add_paragraph()
+            mp.paragraph_format.space_after = Pt(2)
+            mp.paragraph_format.keep_with_next = True
+            _set_run_font(
+                mp.add_run(f"厂家：{d.get('vendor') or '-'}  |  型号：{d.get('model') or '-'}  |  序列号：{d.get('serial_number') or '-'}  |  位置：{d.get('location') or '-'}"),
+                size_pt=8.1,
+                color=CLR_MUTED,
             )
-        elif txt == "{{TABLE_ANOMALIES}}":
-            p.clear()
-            _insert_element_after(
-                p._p,
-                _create_blank_table(
-                    doc,
-                    ["级别", "设备名称", "IP", "异常项", "详细信息"],
-                    [Cm(1.4), Cm(2.8), Cm(2.5), Cm(3.4), Cm(6.7)],
-                    blank_rows=3,
-                ),
-            )
-        elif txt == "{{SECTION_RECOMMENDATIONS}}":
-            _replace_marker_with_recommendations(p, ["各设备运行状态正常，建议保持常规巡检周期并持续关注硬件健康与固件版本。"])
-        elif txt == "{{SECTION_DEVICE_DETAILS}}":
-            _replace_marker_with_manual_details(doc, p, devices)
-        else:
-            _replace_in_paragraph(p, mapping)
+            rows = [
+                [
+                    (str(i), False, CLR_TEXT, WD_ALIGN_PARAGRAPH.CENTER),
+                    (nm, True, CLR_TITLE, WD_ALIGN_PARAGRAPH.LEFT),
+                    (desc, False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                    ("正常", True, _rgb(CLR_OK_HEX), WD_ALIGN_PARAGRAPH.CENTER),
+                    ("", False, CLR_TEXT, WD_ALIGN_PARAGRAPH.LEFT),
+                ]
+                for i, (nm, desc) in enumerate(checklist, start=1)
+            ]
+            _add_styled_table(doc, ["序号", "巡检项", "检查内容", "巡检结果", "备注"], [1.0, 3.6, 7.5, 1.7, 3.8], rows, font_size=8.1, pad_v=40)
+
+    sign_rule = doc.add_paragraph()
+    sign_rule.paragraph_format.space_before = Pt(20)
+    sign_rule.paragraph_format.space_after = Pt(8)
+    sign_rule._p.get_or_add_pPr().append(
+        parse_xml(f'<w:pBdr {nsdecls("w")}><w:bottom w:val="single" w:sz="4" w:space="1" w:color="{HEX_LINE}"/></w:pBdr>')
+    )
+    sign_p = doc.add_paragraph()
+    _set_run_font(sign_p.add_run(f"巡检人：________________　复核人：________________　日期：{date_str}"), size_pt=9.5, color=CLR_TEXT)
 
     buf = io.BytesIO()
     doc.save(buf)

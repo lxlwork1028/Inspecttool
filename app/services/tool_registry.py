@@ -626,6 +626,42 @@ def build_default_presets() -> list[dict[str, Any]]:
                 _cmd("vx_time", "时间与运行状态", "service", "esxcli system time get; uptime"),
             ],
         },
+        {
+            "id": "storage_api_auto",
+            "name": "通用存储 · REST API 自动识别",
+            "device_type": "storage",
+            "vendor": "通用",
+            "protocol": "api",
+            "is_preset": True,
+            "description": "只读 REST API 优先：自动探测 Dell Unity / PowerStore / Dell SC / HDS VSP / Swordfish，401/403 不重试并强制注销会话",
+            "commands": [
+                _cmd("storage_api_snapshot", "存储 REST API 只读快照采集", "storage", "COLLECT_SNAPSHOT", timeout=45),
+            ],
+        },
+        {
+            "id": "storage_dell_api",
+            "name": "Dell 存储 · Unity/PowerStore/SC API",
+            "device_type": "storage",
+            "vendor": "Dell",
+            "protocol": "api",
+            "is_preset": True,
+            "description": "Dell Unity (443) / PowerStore (443 + DRR/Wear Metrics) / Dell SC DSM (3033) 只读 REST API 采集",
+            "commands": [
+                _cmd("storage_api_snapshot", "Dell 存储 REST API 只读快照采集", "storage", "COLLECT_SNAPSHOT", timeout=45),
+            ],
+        },
+        {
+            "id": "storage_hds_vsp_api",
+            "name": "HDS VSP · PF-REST API (GUM/CM)",
+            "device_type": "storage",
+            "vendor": "HDS",
+            "protocol": "api",
+            "is_preset": True,
+            "description": "HDS VSP 内置 GUM (443) 或外置 CM REST (23451) 只读采集，短 aliveTime 会话并在结束时强制注销",
+            "commands": [
+                _cmd("storage_api_snapshot", "HDS VSP PF-REST 只读快照采集", "storage", "COLLECT_SNAPSHOT", timeout=45),
+            ],
+        },
     ]
 
 
@@ -752,7 +788,10 @@ def match_tools_for_device(device: dict[str, Any], allowed_protocols: list[str] 
         if any(s.get("protocol") == proto for s in selected):
             continue
         # Only try protocols the device actually has credentials for (if credentials exist at all)
-        has_cred = bool(device.get(f"{proto}_user"))
+        if proto == "api":
+            has_cred = bool(device.get("api_user") or device.get("redfish_user") or device.get("ssh_user"))
+        else:
+            has_cred = bool(device.get(f"{proto}_user"))
         if not has_cred:
             continue
         # 1. Exact device_type + vendor + protocol

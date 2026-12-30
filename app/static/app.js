@@ -4,10 +4,18 @@
 const TYPE_LABELS = { server: "服务器", storage: "存储设备", switch: "交换机", virtualization: "虚拟化/超融合", other: "其他设备" };
 const HEALTH_LABELS = { healthy: "正常", warning: "警告", critical: "严重", unknown: "未知" };
 const RUN_LABELS = { success: "成功", partial: "部分失败", failed: "失败", skipped: "跳过" };
-const PROTO_LABELS = { redfish: "Redfish", ipmi: "IPMI", ssh: "SSH" };
+const PROTO_LABELS = { api: "REST API", redfish: "Redfish", ipmi: "IPMI", ssh: "SSH" };
+const STORAGE_FAMILIES = [
+  ["auto", "自动识别（推荐）"],
+  ["dell_unity", "Dell Unity / Unity XT (443)"],
+  ["dell_powerstore", "Dell PowerStore T (443)"],
+  ["dell_sc", "Dell SC / Compellent DSM (3033/443)"],
+  ["hds_vsp", "HDS VSP Gxx0 GUM/CM (443/23451)"],
+  ["generic", "通用 Swordfish / Redfish (443)"],
+];
 const DEFAULT_PROTOCOLS_BY_TYPE = {
   server: ["redfish", "ipmi"],
-  storage: ["ssh", "redfish"],
+  storage: ["api", "ssh", "redfish"],
   switch: ["ssh"],
   virtualization: ["ssh", "redfish"],
   other: ["ssh", "redfish"],
@@ -33,9 +41,27 @@ const AI_PRESETS = {
   openai: { label: "OpenAI", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
 };
 
+const CHECK_LABELS = { online: "通讯正常", auth_failed: "认证失败", unreachable: "不可达", skipped: "跳过", unknown: "待验证" };
+const ROLE_LABELS = { admin: "管理员", operator: "巡检操作员", viewer: "只读访客" };
+const PERM_LABELS = {
+  can_inspect: "执行巡检 / 验证 / 导入",
+  can_manage_devices: "管理客户与设备",
+  can_manage_reports: "生成报告 / 手工模版",
+  can_delete: "删除数据（危险操作）",
+  can_manage_tools: "编辑巡检指令集",
+  can_manage_settings: "修改系统设置与模版",
+  can_manage_users: "管理用户与权限",
+};
+
 const state = {
   view: "dashboard",
-  version: "0.1.0",
+  version: "0.3.0",
+  author: "lxlwork1028",
+  copyright: "© 2026 lxlwork1028. All Rights Reserved.",
+  keySource: null,
+  currentUser: null,
+  users: [],
+  helpMarkdown: "",
   customers: [],
   currentCustomer: localStorage.getItem("inspecttool_customer") || "",
   devices: [],
@@ -49,10 +75,12 @@ const state = {
   selectedDeviceIds: new Set(),
   inspectDeviceIds: new Set(),
   selectedLogEntries: new Set(),
+  selectedReportBatches: new Set(),
   deviceFilter: { q: "", type: "", vendor: "" },
   toolFilter: { q: "", type: "", protocol: "" },
   activeInspectJob: null,
   activeAssetJob: null,
+  activeCheckJob: null,
   activeOobJob: null,
   activeSwitchJob: null,
   lastImportResult: null,
@@ -94,6 +122,11 @@ async function api(url, opts = {}) {
     delete options.json;
   }
   const resp = await fetch(url, options);
+  if (resp.status === 401 && !url.startsWith("/api/auth/")) {
+    state.currentUser = null;
+    showAuthOverlay(false);
+    throw new Error("登录状态已失效，请重新登录");
+  }
   if (!resp.ok) {
     let detail = `请求失败 (HTTP ${resp.status})`;
     try {
@@ -167,6 +200,125 @@ function closeModal() {
   document.getElementById("modal-backdrop").classList.add("hidden");
 }
 
+function confirmDialog({ title = "确认操作", message = "确定继续？", confirmText = "确认删除", danger = true } = {}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      resolve(val);
+    };
+    openModal(
+      title,
+      `<div style="font-size:13.5px;line-height:1.65">${esc(message).replace(/\n/g, "<br>")}</div>`,
+      [
+        { label: "取消", onClick: () => done(false) },
+        { label: confirmText, cls: danger ? "btn-danger" : "btn-primary", onClick: () => done(true) },
+      ]
+    );
+    const closeBtn = document.getElementById("modal-close");
+    if (closeBtn) closeBtn.onclick = () => { done(false); closeBtn.onclick = closeModal; };
+  });
+}
+
+function hasPerm(perm) {
+  const u = state.currentUser;
+  if (!u) return false;
+  if (u.role === "admin") return true;
+  return !!u[perm];
+}
+
+function renderMarkdownSafe(mdText) {
+  const lines = String(mdText || "").replace(/\r\n/g, "\n").split("\n");
+  const inline = (s) => esc(s)
+    .replace(/<br\s*\/?>/gi, "<br>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+
+  // Re-allow only literal <br> markers from our own generated markdown tables
+  const inlineTbl = (s) => esc(s)
+    .replace(/&lt;br\s*\/?&gt;/gi, "<br>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+
+  const splitRow = (line) => line.replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, "|").trim());
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^```/.test(line.trim())) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      i++;
+      out.push(`<pre><code>${esc(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+    if (/^---+$/.test(line.trim())) {
+      out.push("<hr />");
+      i++;
+      continue;
+    }
+    const hm = line.match(/^(#{1,4})\s+(.*)$/);
+    if (hm) {
+      const lvl = Math.min(hm[1].length, 3);
+      out.push(`<h${lvl}>${inline(hm[2])}</h${lvl}>`);
+      i++;
+      continue;
+    }
+    if (/^\|/.test(line.trim()) && i + 1 < lines.length && /^\|[\s:-]+\|/.test(lines[i + 1].trim())) {
+      const headers = splitRow(line);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && /^\|/.test(lines[i].trim())) {
+        bodyRows.push(splitRow(lines[i]));
+        i++;
+      }
+      out.push(`<table><thead><tr>${headers.map(h => `<th>${inlineTbl(h)}</th>`).join("")}</tr></thead><tbody>${bodyRows.map(r => `<tr>${r.map(c => `<td>${inlineTbl(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+      continue;
+    }
+    if (/^>\s?/.test(line)) {
+      const bq = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        bq.push(lines[i].replace(/^>\s?/, ""));
+        i++;
+      }
+      out.push(`<blockquote>${bq.map(inline).join("<br>")}</blockquote>`);
+      continue;
+    }
+    if (/^[-*]\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
+        items.push(`<li>${inline(lines[i].replace(/^[-*]\s+/, ""))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i])) {
+        items.push(`<li>${inline(lines[i].replace(/^\d+\.\s+/, ""))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    out.push(`<p>${inline(line)}</p>`);
+    i++;
+  }
+  return out.join("\n");
+}
+
 function enc(s) {
   return encodeURIComponent(s || "");
 }
@@ -180,7 +332,10 @@ async function loadBootstrap() {
     api("/api/templates/info"),
     api("/api/tools/redfish-catalog").catch(() => ({ commands: [] })),
   ]);
-  state.version = setData.version || "0.1.0";
+  state.version = setData.version || "0.3.0";
+  state.author = setData.author || "lxlwork1028";
+  state.copyright = setData.copyright || "© 2026 lxlwork1028. All Rights Reserved.";
+  state.keySource = setData.key_source || null;
   state.settings = setData.settings;
   state.ipmiStatus = setData.ipmi_status;
   state.customers = custData.customers || [];
@@ -189,6 +344,11 @@ async function loadBootstrap() {
   state.templatesInfo = tplData;
 
   document.getElementById("version-badge").textContent = `v${state.version}`;
+  const authorEl = document.getElementById("footer-author");
+  const copyEl = document.getElementById("footer-copyright");
+  if (authorEl) authorEl.textContent = state.author;
+  if (copyEl) copyEl.textContent = state.copyright;
+  syncUserUI();
   updateStatusChips();
   syncCustomerSelect();
 
@@ -196,6 +356,21 @@ async function loadBootstrap() {
     await loadCustomerData(state.currentCustomer);
   }
   renderView();
+}
+
+function syncUserUI() {
+  const menu = document.getElementById("user-menu");
+  const badge = document.getElementById("user-badge");
+  const navUsers = document.getElementById("nav-users");
+  if (state.currentUser) {
+    menu.classList.remove("hidden");
+    const roleLbl = ROLE_LABELS[state.currentUser.role] || state.currentUser.role;
+    badge.textContent = `${state.currentUser.display_name || state.currentUser.username} (${roleLbl})`;
+    if (navUsers) navUsers.classList.toggle("hidden", !hasPerm("can_manage_users"));
+  } else {
+    menu.classList.add("hidden");
+    if (navUsers) navUsers.classList.add("hidden");
+  }
 }
 
 function updateStatusChips() {
@@ -322,7 +497,9 @@ function renderView() {
     case "logs": renderLogs(root); break;
     case "diag": renderDiag(root); break;
     case "reports": renderReports(root); break;
+    case "users": renderUsers(root); break;
     case "settings": renderSettings(root); break;
+    case "help": renderHelp(root); break;
     default: renderDashboard(root);
   }
 }
@@ -516,6 +693,7 @@ function renderDevices(root) {
           <button class="btn btn-teal" id="dev-export-kit" title="导出 Linux/Windows 通用单客户离线巡检 tar 包">导出离线巡检包</button>
         </div>
         <div class="toolbar-group">
+          <button class="btn btn-teal" id="dev-check-btn">验证通讯</button>
           <button class="btn" id="dev-asset-collect">采集资产信息</button>
           <button class="btn" id="dev-asset-export">导出资产台账</button>
           <button class="btn btn-danger" id="dev-batch-del" ${state.selectedDeviceIds.size ? "" : "disabled"}>删除选中 (${state.selectedDeviceIds.size})</button>
@@ -534,9 +712,15 @@ function renderDevices(root) {
             ${VENDORS.map(v => `<option value="${esc(v)}" ${state.deviceFilter.vendor === v ? "selected" : ""}>${esc(v)}</option>`).join("")}
           </select>
         </div>
-        <div class="muted" id="dev-count-hint" style="font-size:12.5px">共 ${list.length} / ${state.devices.length} 台设备</div>
+        <div class="toolbar-group" style="gap:6px">
+          <span class="muted" id="dev-count-hint" style="font-size:12.5px;margin-right:4px">共 ${list.length} / ${state.devices.length} 台设备</span>
+          <button class="btn btn-sm btn-ghost" id="dev-sel-all" title="勾选当前筛选出的全部设备">全选</button>
+          <button class="btn btn-sm btn-ghost" id="dev-invert-sel" title="反转当前筛选列表中的勾选状态">反选</button>
+          <button class="btn btn-sm btn-ghost" id="dev-sel-clr" title="清空已勾选设备">清空</button>
+        </div>
       </div>
 
+      ${state.activeCheckJob ? renderCheckJobBanner(state.activeCheckJob) : ""}
       ${state.activeAssetJob ? renderAssetJobBanner(state.activeAssetJob) : ""}
 
       <div class="table-wrap" style="margin-top:12px">
@@ -551,6 +735,7 @@ function renderDevices(root) {
               <th>序列号 (SN)</th>
               <th>配置摘要</th>
               <th>协议</th>
+              <th>通讯状态</th>
               <th>健康状态</th>
               <th>操作</th>
             </tr>
@@ -574,11 +759,13 @@ function renderDevices(root) {
       delBtn.textContent = `删除选中 (${state.selectedDeviceIds.size})`;
     }
     tbody.innerHTML = curList.length === 0
-      ? `<tr><td colspan="10" style="text-align:center;padding:32px" class="muted">暂无符合条件的设备，可通过「添加设备」「网段扫描」或「导入 Excel」批量录入。</td></tr>`
+      ? `<tr><td colspan="11" style="text-align:center;padding:32px" class="muted">暂无符合条件的设备，可通过「添加设备」「网段扫描」或「导入 Excel」批量录入。</td></tr>`
       : curList.map(d => {
         const a = d.asset_info || {};
         const cfg = [a.cpu_summary, a.memory_summary, a.disk_summary].filter(Boolean).join(" / ");
         const h = d.last_health_status || "unknown";
+        const ck = d.last_check_status || "unknown";
+        const ckTip = [d.last_check_protocol, d.last_check_ms != null ? `${d.last_check_ms}ms` : "", d.last_check_error].filter(Boolean).join(" · ");
         return `
           <tr>
             <td><input type="checkbox" class="dev-chk" data-id="${esc(d.id)}" ${state.selectedDeviceIds.has(d.id) ? "checked" : ""} /></td>
@@ -587,10 +774,12 @@ function renderDevices(root) {
             <td><span class="badge badge-info">${esc(TYPE_LABELS[d.device_type] || d.device_type)}</span></td>
             <td>${esc(d.vendor || "-")}<div class="muted" style="font-size:11.5px">${esc(d.model || a.model || "-")}</div></td>
             <td class="mono">${esc(d.serial_number || a.serial_number || "-")}</td>
-            <td style="max-width:200px;font-size:12px">${esc(cfg || (a.collected_at ? "已采集" : "未采集"))}</td>
+            <td style="max-width:190px;font-size:12px">${esc(cfg || (a.collected_at ? "已采集" : "未采集"))}</td>
             <td>${(d.preferred_protocols || []).map(p => `<span class="badge badge-proto">${esc(p)}</span>`).join(" ")}</td>
+            <td title="${esc(ckTip)}"><span class="badge badge-${esc(ck)}">${esc(CHECK_LABELS[ck] || "待验证")}</span>${d.last_check_protocol ? `<div class="muted mono" style="font-size:10.5px">${esc(d.last_check_protocol)}${d.last_check_ms != null ? ` ${d.last_check_ms}ms` : ""}</div>` : ""}</td>
             <td><span class="badge badge-${h}">${HEALTH_LABELS[h] || "未知"}</span></td>
             <td style="white-space:nowrap">
+              <button class="btn btn-sm" data-dev-check="${esc(d.id)}" title="验证此设备通讯与认证">验证</button>
               <button class="btn btn-sm" data-dev-edit="${esc(d.id)}">编辑</button>
               <button class="btn btn-sm" data-dev-asset="${esc(d.id)}" title="单独采集此设备基础信息">采集</button>
               <button class="btn btn-sm btn-danger" data-dev-del="${esc(d.id)}">删</button>
@@ -604,6 +793,28 @@ function renderDevices(root) {
         renderDeviceRows();
       };
     });
+    tbody.querySelectorAll("[data-dev-check]").forEach(b => {
+      b.onclick = async () => {
+        const dev = state.devices.find(x => x.id === b.dataset.devCheck);
+        if (!dev) return;
+        b.disabled = true;
+        b.textContent = "...";
+        try {
+          const res = await api(`/api/customers/${enc(state.currentCustomer)}/devices/check-one`, {
+            method: "POST",
+            json: { device_id: dev.id, bmc_ip: dev.bmc_ip, ip: dev.ip, device_type: dev.device_type, vendor: dev.vendor, preferred_protocols: dev.preferred_protocols, storage_family: dev.storage_family || "auto", api_port: dev.api_port || 443, api_user: dev.api_user || "", redfish_port: dev.redfish_port, redfish_user: dev.redfish_user, ipmi_port: dev.ipmi_port, ipmi_user: dev.ipmi_user, ssh_port: dev.ssh_port, ssh_user: dev.ssh_user, timeout: 12 },
+          });
+          const r = res.result;
+          toast(`${dev.name}: ${CHECK_LABELS[r.status] || r.status}${r.protocol ? ` (${r.protocol}, ${r.elapsed_ms}ms)` : ""}${r.error ? ` - ${r.error}` : ""}`, r.status === "online" ? "ok" : (r.status === "auth_failed" ? "err" : "warn"));
+          await loadCustomerData(state.currentCustomer);
+          renderView();
+        } catch (err) {
+          toast(err.message, "err");
+          b.disabled = false;
+          b.textContent = "验证";
+        }
+      };
+    });
     tbody.querySelectorAll("[data-dev-edit]").forEach(b => {
       b.onclick = () => openDeviceModal(state.devices.find(x => x.id === b.dataset.devEdit));
     });
@@ -612,9 +823,16 @@ function renderDevices(root) {
     });
     tbody.querySelectorAll("[data-dev-del]").forEach(b => {
       b.onclick = async () => {
-        if (!confirm("确定删除此设备？")) return;
+        const dev = state.devices.find(x => x.id === b.dataset.devDel);
+        const ok = await confirmDialog({
+          title: "确认删除设备",
+          message: `确定删除设备「${dev ? dev.name : b.dataset.devDel}」？删除后不可恢复。`,
+          confirmText: "确认删除",
+        });
+        if (!ok) return;
         try {
           await api(`/api/customers/${enc(state.currentCustomer)}/devices/${enc(b.dataset.devDel)}`, { method: "DELETE" });
+          state.selectedDeviceIds.delete(b.dataset.devDel);
           toast("设备已删除");
           await loadCustomersOnly();
           await loadCustomerData(state.currentCustomer);
@@ -658,12 +876,37 @@ function renderDevices(root) {
   document.getElementById("dev-export-btn").onclick = () => openExportModal("devices");
   document.getElementById("dev-export-kit").onclick = () => openPortableExportModal(state.currentCustomer, state.devices.length);
   document.getElementById("dev-asset-export").onclick = () => openExportModal("assets");
+  document.getElementById("dev-sel-all").onclick = () => {
+    filteredDevices().forEach(d => state.selectedDeviceIds.add(d.id));
+    renderDeviceRows();
+  };
+  document.getElementById("dev-invert-sel").onclick = () => {
+    const curList = filteredDevices();
+    curList.forEach(d => {
+      if (state.selectedDeviceIds.has(d.id)) state.selectedDeviceIds.delete(d.id);
+      else state.selectedDeviceIds.add(d.id);
+    });
+    renderDeviceRows();
+  };
+  document.getElementById("dev-sel-clr").onclick = () => {
+    state.selectedDeviceIds.clear();
+    renderDeviceRows();
+  };
+  document.getElementById("dev-check-btn").onclick = () => {
+    const ids = state.selectedDeviceIds.size ? [...state.selectedDeviceIds] : null;
+    startDeviceCheck(ids);
+  };
   document.getElementById("dev-asset-collect").onclick = () => {
     const ids = state.selectedDeviceIds.size ? [...state.selectedDeviceIds] : null;
     startAssetCollect(ids);
   };
   document.getElementById("dev-batch-del").onclick = async () => {
-    if (!confirm(`确定删除选中的 ${state.selectedDeviceIds.size} 台设备？`)) return;
+    const ok = await confirmDialog({
+      title: "确认批量删除设备",
+      message: `确定删除选中的 ${state.selectedDeviceIds.size} 台设备？删除后不可恢复。`,
+      confirmText: `确认删除 (${state.selectedDeviceIds.size})`,
+    });
+    if (!ok) return;
     try {
       const res = await api(`/api/customers/${enc(state.currentCustomer)}/devices/batch-delete`, {
         method: "POST",
@@ -690,6 +933,52 @@ function renderDevices(root) {
     else curList.forEach(d => state.selectedDeviceIds.delete(d.id));
     renderDeviceRows();
   };
+}
+
+function renderCheckJobBanner(job) {
+  const pct = job.total ? Math.round((job.completed / job.total) * 100) : 0;
+  const stTxt = job.status === "completed" ? "已完成" : (job.status === "failed" ? `失败：${job.error || ""}` : "进行中");
+  return `
+    <div style="margin-top:12px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
+      <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px">
+        <strong>通讯验证任务 ${esc(stTxt)}</strong>
+        <span class="mono">${job.completed}/${job.total} (正常 ${job.online || 0} / 认证失败 ${job.auth_failed || 0} / 不可达 ${job.unreachable || 0})</span>
+      </div>
+      <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+    </div>`;
+}
+
+async function startDeviceCheck(deviceIds) {
+  try {
+    const res = await api(`/api/customers/${enc(state.currentCustomer)}/devices/check`, {
+      method: "POST",
+      json: { device_ids: deviceIds, timeout: 12, concurrency: 10 },
+    });
+    state.activeCheckJob = res.job;
+    toast("通讯验证任务已启动", "info");
+    renderView();
+    pollCheckJob(res.job.job_id);
+  } catch (err) { toast(err.message, "err"); }
+}
+
+function pollCheckJob(jobId) {
+  const timer = setInterval(async () => {
+    try {
+      const res = await api(`/api/devices/check-jobs/${jobId}`);
+      state.activeCheckJob = res.job;
+      if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+      if (res.job.status === "completed" || res.job.status === "failed") {
+        clearInterval(timer);
+        if (res.job.status === "completed") {
+          toast(`验证完成：正常 ${res.job.online}，认证失败 ${res.job.auth_failed}，不可达 ${res.job.unreachable}`, (res.job.auth_failed || res.job.unreachable) ? "warn" : "ok");
+        } else {
+          toast(`验证任务失败：${res.job.error || ""}`, "err");
+        }
+        await loadCustomerData(state.currentCustomer);
+        if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+      }
+    } catch { clearInterval(timer); }
+  }, 1000);
 }
 
 function renderAssetJobBanner(job) {
@@ -759,7 +1048,8 @@ function renderInspect(root) {
       <div class="form-grid-3" style="margin-bottom:14px">
         <div class="field">
           <label>允许执行的协议</label>
-          <div style="display:flex;gap:12px;padding-top:6px">
+          <div style="display:flex;gap:12px;padding-top:6px;flex-wrap:wrap">
+            <label><input type="checkbox" class="ins-proto" value="api" checked /> REST API（存储优先）</label>
             <label><input type="checkbox" class="ins-proto" value="redfish" checked /> Redfish</label>
             <label><input type="checkbox" class="ins-proto" value="ipmi" checked /> IPMI</label>
             <label><input type="checkbox" class="ins-proto" value="ssh" checked /> SSH</label>
@@ -1066,7 +1356,8 @@ function renderTools(root) {
         const msg = targetTool && targetTool.is_preset
           ? `确定删除预设指令集「${targetTool.name}」？（后续可随时通过顶部「恢复默认预设」找回）`
           : `确定删除指令集 ${b.dataset.toolDel}？`;
-        if (!confirm(msg)) return;
+        const ok = await confirmDialog({ title: "确认删除指令集", message: msg, confirmText: "确认删除" });
+        if (!ok) return;
         try {
           await api(`/api/tools/${enc(b.dataset.toolDel)}`, { method: "DELETE" });
           toast("指令集已删除");
@@ -1087,7 +1378,8 @@ function renderTools(root) {
   document.getElementById("tool-proto").onchange = (e) => { state.toolFilter.protocol = e.target.value; renderToolCards(); };
   document.getElementById("tool-new").onclick = () => openToolEditor(null);
   document.getElementById("tool-reset").onclick = async () => {
-    if (!confirm("将恢复所有内置预设指令集（自定义指令集不受影响），是否继续？")) return;
+    const ok = await confirmDialog({ title: "恢复默认预设指令集", message: "将恢复所有内置预设指令集（自定义指令集不受影响），是否继续？", confirmText: "确认恢复", danger: false });
+    if (!ok) return;
     try {
       const res = await api("/api/tools/reset-presets", { method: "POST" });
       toast(`已恢复 ${res.restored_count} 套内置预设指令集`);
@@ -1181,7 +1473,8 @@ function renderLogs(root) {
   document.getElementById("log-del-selected").onclick = async () => {
     const entries = [...state.selectedLogEntries];
     if (!entries.length) return;
-    if (!confirm(`确定删除选中的 ${entries.length} 个日志项（批次或文件）？删除后不可恢复。`)) return;
+    const ok = await confirmDialog({ title: "确认删除日志", message: `确定删除选中的 ${entries.length} 个日志项（批次或文件）？删除后不可恢复。`, confirmText: "确认删除" });
+    if (!ok) return;
     try {
       const res = await api("/api/logs/delete", {
         method: "POST",
@@ -1212,7 +1505,8 @@ function renderLogs(root) {
     b.onclick = async () => {
       const entry = b.dataset.delLogEntry;
       const label = b.dataset.delLogLabel || entry;
-      if (!confirm(`确定删除 ${label}？删除后不可恢复。`)) return;
+      const ok = await confirmDialog({ title: "确认删除日志", message: `确定删除 ${label}？删除后不可恢复。`, confirmText: "确认删除" });
+      if (!ok) return;
       try {
         await api("/api/logs/delete", {
           method: "POST",
@@ -1580,7 +1874,8 @@ function renderDiag(root) {
     delLast.onclick = async () => {
       const rel = delLast.dataset.rel;
       if (!rel) return;
-      if (!confirm(`确定删除本次导入批次 ${rel}？删除后不可恢复。`)) return;
+      const ok = await confirmDialog({ title: "确认删除导入批次", message: `确定删除本次导入批次 ${rel}？删除后不可恢复。`, confirmText: "确认删除" });
+      if (!ok) return;
       try {
         await api("/api/logs/delete", {
           method: "POST",
@@ -1600,7 +1895,8 @@ function renderDiag(root) {
   root.querySelectorAll("[data-diag-del-run]").forEach(b => {
     b.onclick = async () => {
       const rel = b.dataset.diagDelRun;
-      if (!confirm(`确定删除诊断批次 ${rel}？删除后不可恢复。`)) return;
+      const ok = await confirmDialog({ title: "确认删除诊断批次", message: `确定删除诊断批次 ${rel}？删除后不可恢复。`, confirmText: "确认删除" });
+      if (!ok) return;
       try {
         await api("/api/logs/delete", {
           method: "POST",
@@ -1729,39 +2025,157 @@ function pollDiagJob(jobId, kind) {
   }, 1500);
 }
 
-// ---------- View 6: AI Reports ----------
+function openPolishModal(title, relPath) {
+  const ai = (state.settings && state.settings.ai) || {};
+  const aiReady = !!ai.enabled;
+  openModal(
+    `AI 润色报告 · ${title}`,
+    `<div class="form-grid">
+      <div class="field span-2">
+        <div style="padding:9px 12px;border-radius:7px;border:1px solid var(--border);background:var(--surface-2);font-size:12.5px;line-height:1.5">
+          ${aiReady
+            ? `当前模型：<strong>${esc(ai.model || "-")}</strong>。润色仅优化总结与处理建议措辞，<strong>严禁篡改实测指标或把严重故障降级为正常</strong>，完成后自动重写 .json / .md / .docx。`
+            : `<span style="color:var(--warning)"><strong>提示：</strong>AI 大模型尚未启用，请先前往「系统与模版设置」开启 AI 并配置 API Key 后再执行润色。</span>`}
+        </div>
+      </div>
+      <div class="field span-2">
+        <label>润色要求（可选）</label>
+        <textarea id="pol-prompt" rows="3" placeholder="例如：语言更加简练正式，突出需优先处理的存储容量与硬件故障风险，适合汇报客户管理层。"></textarea>
+      </div>
+    </div>`,
+    [
+      ...(aiReady ? [] : [{ label: "去系统设置", cls: "btn-teal", onClick: () => { closeModal(); switchView("settings"); } }]),
+      { label: "取消" },
+      {
+        label: "开始 AI 润色", cls: "btn-primary", onClick: async (btn) => {
+          if (!aiReady) return toast("请先在系统设置中启用 AI 大模型", "warn");
+          btn.disabled = true;
+          btn.textContent = "润色中...";
+          try {
+            const res = await api("/api/reports/polish", {
+              method: "POST",
+              json: {
+                customer_name: state.currentCustomer,
+                path: relPath,
+                custom_prompt: document.getElementById("pol-prompt").value.trim(),
+              },
+            });
+            closeModal();
+            toast(`AI 润色完成（${res.report.ai_model_info || "已更新 Word 与 Markdown"}）`);
+            await loadCustomerData(state.currentCustomer);
+            renderReports(document.getElementById("view-root"));
+          } catch (err) {
+            toast(err.message, "err");
+            btn.disabled = false;
+            btn.textContent = "开始 AI 润色";
+          }
+        }
+      },
+    ]
+  );
+}
+
+// ---------- View 6: Reports (Single + Multi-Batch Merge + MD Preview/Export) ----------
+function openMarkdownPreview(title, relPath) {
+  openModal(
+    `Markdown 报告预览 · ${title}`,
+    `<div class="muted" style="padding:20px;text-align:center">正在加载...</div>`,
+    [
+      { label: "下载 Markdown (.md)", cls: "btn-primary", onClick: () => downloadFile(`/api/customers/${enc(state.currentCustomer)}/reports/download?path=${enc(relPath)}`).catch(e => toast(e.message, "err")) },
+      { label: "关闭" },
+    ],
+    true
+  );
+  api(`/api/customers/${enc(state.currentCustomer)}/reports/content?path=${enc(relPath)}`)
+    .then(res => {
+      const body = document.getElementById("modal-body");
+      if (body) body.innerHTML = `<div class="md-preview">${renderMarkdownSafe(res.content || "")}</div>`;
+    })
+    .catch(err => {
+      const body = document.getElementById("modal-body");
+      if (body) body.innerHTML = `<div class="auth-err">${esc(err.message)}</div>`;
+    });
+}
+
 function renderReports(root) {
   if (!state.currentCustomer) {
-    setHeader("AI 巡检报告", "");
+    setHeader("巡检报告", "");
     root.innerHTML = `<div class="card empty-state"><h3>请先创建并选择客户</h3></div>`;
     return;
   }
-  setHeader("AI 巡检报告", `data/${state.currentCustomer}/report/<日期>/`);
+  setHeader("巡检报告", `data/${state.currentCustomer}/report/<日期>/`);
+
+  const batchKeys = state.logs.map(r => `${r.date_str}|${r.time_str}`);
+  for (const k of [...state.selectedReportBatches]) {
+    if (!batchKeys.includes(k)) state.selectedReportBatches.delete(k);
+  }
+  const selCount = state.selectedReportBatches.size;
 
   root.innerHTML = `
     <div class="card">
       <div class="toolbar">
         <div>
-          <h2 class="card-title">生成新的巡检分析报告</h2>
-          <p class="card-subtitle">基于本地健康诊断规则 + OpenAI 兼容大模型，将原始巡检结果整理成 Word (.docx) 报告</p>
+          <h2 class="card-title">生成巡检报告（支持多批次合并）</h2>
+          <p class="card-subtitle">勾选 1 批生成单次报告；勾选 2 批及以上将自动合并去重（重复设备取最新结果），同步输出 Word (.docx) 与 Markdown (.md)</p>
         </div>
         <div class="toolbar-group">
-          <button class="btn btn-teal" id="rep-manual-tpl-btn" title="按自动报告样式导出包含全部设备的 Word 手工巡检模版（默认全部健康/正常）">一键生成巡检报告手工模版</button>
-          <button class="btn btn-primary" id="rep-new-btn" ${state.logs.length ? "" : "disabled"}>选择批次生成报告</button>
+          <button class="btn btn-teal" id="rep-manual-tpl-btn" title="按规范样式导出包含全部设备的 Word 手工巡检模版（默认全部正常）">手工巡检模版 (.docx)</button>
+          <button class="btn btn-primary" id="rep-new-btn" ${state.logs.length ? "" : "disabled"}>${selCount > 1 ? `合并生成报告 (${selCount} 批)` : (selCount === 1 ? "生成所选批次报告" : "选择批次生成报告")}</button>
         </div>
       </div>
+
+      ${state.logs.length ? `
+      <div style="margin-top:12px">
+        <div class="toolbar" style="margin-bottom:8px">
+          <div class="toolbar-group">
+            <button class="btn btn-sm" id="rep-batch-all">全选批次</button>
+            <button class="btn btn-sm" id="rep-batch-inv">反选</button>
+            <button class="btn btn-sm" id="rep-batch-clr">清空</button>
+          </div>
+          <span class="muted" style="font-size:12px">已选 ${selCount} / ${state.logs.length} 个批次</span>
+        </div>
+        <div class="table-wrap" style="max-height:220px;overflow-y:auto">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px">选</th>
+                <th>批次日期</th>
+                <th>批次时间</th>
+                <th>来源</th>
+                <th>设备数</th>
+                <th>结果统计</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${state.logs.map(r => {
+                const key = `${r.date_str}|${r.time_str}`;
+                return `
+                  <tr>
+                    <td><input type="checkbox" class="rep-batch-chk" data-key="${esc(key)}" ${state.selectedReportBatches.has(key) ? "checked" : ""} /></td>
+                    <td class="mono">${esc(r.date_str)}</td>
+                    <td class="mono">${esc(r.time_str.replace(/-/g, ":"))}</td>
+                    <td>${esc(r.source || "在线巡检")}</td>
+                    <td>${r.total || 0} 台</td>
+                    <td class="muted" style="font-size:12px">成功 ${r.succeeded || 0} / 部分 ${r.partial || 0} / 失败 ${r.failed || 0}</td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>` : ""}
     </div>
 
-    ${state.reports.length === 0 ? `<div class="card empty-state"><h3>暂无已生成的巡检报告</h3><p>点击上方「选择批次生成报告」或在「原始日志归集」页面点击任意批次即可生成 Word 报告。</p></div>` :
+    ${state.reports.length === 0 ? `<div class="card empty-state"><h3>暂无已生成的巡检报告</h3><p>勾选上方巡检批次即可生成 Word 与 Markdown 报告。</p></div>` :
       state.reports.map(r => {
         const st = r.stats || {};
         const overallCls = st.critical > 0 ? "badge-critical" : (st.warning > 0 ? "badge-warning" : "badge-healthy");
+        const merged = r.merged_batches || [];
         return `
           <div class="card">
             <div class="card-header">
               <div>
                 <h3 class="card-title">${esc(r.title)}</h3>
-                <div class="muted mono" style="font-size:11.5px;margin-top:3px">${esc(r.report_dir)} · ${esc(r.generated_at)}</div>
+                <div class="muted mono" style="font-size:11.5px;margin-top:3px">${esc(r.report_dir)} · ${esc(r.generated_at)}${merged.length > 1 ? ` · 合并 ${merged.length} 批` : ""}</div>
               </div>
               <div class="toolbar-group">
                 <span class="badge ${overallCls}">${esc(r.overall_status)}</span>
@@ -1770,21 +2184,43 @@ function renderReports(root) {
             <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">
               <span class="badge badge-info">共 ${st.total || 0} 台</span>
               <span class="badge badge-healthy">正常 ${st.healthy || 0}</span>
-              <span class="badge badge-warning">警告 ${st.warning || 0}</span>
+              <span class="badge badge-warning">告警 ${st.warning || 0}</span>
               <span class="badge badge-critical">严重 ${st.critical || 0}</span>
-              <span class="badge badge-unknown">未知 ${st.unknown || 0}</span>
-              <span class="muted" style="font-size:12px">${esc(r.ai_model_info)}</span>
+              ${st.unknown ? `<span class="badge badge-unknown">采集失败 ${st.unknown}</span>` : ""}
             </div>
             <p style="margin:0 0 12px;line-height:1.6">${esc(r.executive_summary)}</p>
             <div class="toolbar-group">
-              ${r.docx_file ? `<button class="btn btn-primary btn-sm" data-dl-rep="${esc(r.docx_file)}">下载 Word 报告 (.docx)</button>` : ""}
-              ${r.md_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.md_file)}">下载摘要 (.md)</button>` : ""}
-              ${r.json_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.json_file)}">下载分析 JSON</button>` : ""}
+              ${r.docx_file ? `<button class="btn btn-primary btn-sm" data-dl-rep="${esc(r.docx_file)}">下载 Word (.docx)</button>` : ""}
+              ${r.md_file ? `<button class="btn btn-teal btn-sm" data-preview-md="${esc(r.md_file)}" data-preview-title="${esc(r.title)}">预览 Markdown</button>` : ""}
+              ${r.md_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.md_file)}">导出 Markdown (.md)</button>` : ""}
+              ${r.json_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.json_file)}">下载 JSON</button>` : ""}
+              ${r.json_file ? `<button class="btn btn-sm btn-polish" data-polish-rep="${esc(r.json_file)}" data-polish-title="${esc(r.title)}" title="调用已配置的 AI 大模型润色总结与建议，并同步重写 Word 与 Markdown">${r.ai_polished ? "再次 AI 润色" : "AI 润色"}</button>` : ""}
+              ${r.ai_polished ? `<span class="badge badge-info" title="${esc(r.polished_at || "")}">已润色</span>` : ""}
               <button class="btn btn-danger btn-sm" data-del-rep="${esc(r.json_file || r.docx_file || r.md_file)}" data-del-rep-title="${esc(r.title)}" style="margin-left:auto">删除报告</button>
             </div>
           </div>`;
       }).join("")}
   `;
+
+  root.querySelectorAll(".rep-batch-chk").forEach(chk => {
+    chk.onchange = () => {
+      if (chk.checked) state.selectedReportBatches.add(chk.dataset.key);
+      else state.selectedReportBatches.delete(chk.dataset.key);
+      renderReports(root);
+    };
+  });
+  const btnAll = document.getElementById("rep-batch-all");
+  if (btnAll) btnAll.onclick = () => { batchKeys.forEach(k => state.selectedReportBatches.add(k)); renderReports(root); };
+  const btnInv = document.getElementById("rep-batch-inv");
+  if (btnInv) btnInv.onclick = () => {
+    batchKeys.forEach(k => {
+      if (state.selectedReportBatches.has(k)) state.selectedReportBatches.delete(k);
+      else state.selectedReportBatches.add(k);
+    });
+    renderReports(root);
+  };
+  const btnClr = document.getElementById("rep-batch-clr");
+  if (btnClr) btnClr.onclick = () => { state.selectedReportBatches.clear(); renderReports(root); };
 
   document.getElementById("rep-manual-tpl-btn").onclick = async (e) => {
     const btn = e.currentTarget;
@@ -1799,13 +2235,24 @@ function renderReports(root) {
       toast(err.message, "err");
     } finally {
       btn.disabled = false;
-      btn.textContent = "一键生成巡检报告手工模版";
+      btn.textContent = "手工巡检模版 (.docx)";
     }
   };
   document.getElementById("rep-new-btn").onclick = () => {
     if (!state.logs.length) return;
-    openAnalyzeModal(state.logs[0].date_str, state.logs[0].time_str);
+    const selected = [...state.selectedReportBatches];
+    if (selected.length > 0) {
+      openAnalyzeModal(null, null, selected);
+    } else {
+      openAnalyzeModal(state.logs[0].date_str, state.logs[0].time_str);
+    }
   };
+  root.querySelectorAll("[data-preview-md]").forEach(b => {
+    b.onclick = () => openMarkdownPreview(b.dataset.previewTitle || "", b.dataset.previewMd);
+  });
+  root.querySelectorAll("[data-polish-rep]").forEach(b => {
+    b.onclick = () => openPolishModal(b.dataset.polishTitle || "", b.dataset.polishRep);
+  });
   root.querySelectorAll("[data-dl-rep]").forEach(b => {
     b.onclick = () => downloadFile(`/api/customers/${enc(state.currentCustomer)}/reports/download?path=${enc(b.dataset.dlRep)}`).catch(e => toast(e.message, "err"));
   });
@@ -1814,7 +2261,12 @@ function renderReports(root) {
       const p = b.dataset.delRep;
       const title = b.dataset.delRepTitle || p;
       if (!p) return;
-      if (!confirm(`确定删除报告「${title}」（含关联的 .docx / .md / .json）？删除后不可恢复。`)) return;
+      const ok = await confirmDialog({
+        title: "确认删除巡检报告",
+        message: `确定删除报告「${title}」（含关联的 .docx / .md / .json）？删除后不可恢复。`,
+        confirmText: "确认删除",
+      });
+      if (!ok) return;
       try {
         await api("/api/reports/delete", {
           method: "POST",
@@ -1913,12 +2365,33 @@ function renderSettings(root) {
               <label>默认超时(秒)</label>
               <input type="number" id="set-timeout" min="5" max="180" value="${s.default_timeout || 25}" />
             </div>
+            <div class="field">
+              <label>监听地址 (Listen Host)</label>
+              <input type="text" id="set-host" value="${esc(s.listen_host || "127.0.0.1")}" placeholder="127.0.0.1 或 0.0.0.0" />
+            </div>
+            <div class="field">
+              <label>监听端口 (Listen Port)</label>
+              <input type="number" id="set-port" min="1" max="65535" value="${s.listen_port || 8999}" />
+            </div>
+            <div class="field span-2 muted" style="font-size:12px">
+              修改监听地址/端口后需重启服务生效；默认端口为 <strong>8999</strong>。命令行 <code>--host / --port</code> 或环境变量 <code>INSPECTTOOL_PORT</code> 可临时覆盖。
+            </div>
             <div class="field span-2">
               <label><input type="checkbox" id="set-redact" ${s.redact_secrets_in_logs !== false ? "checked" : ""} /> 巡检原始日志中自动隐藏账号密码</label>
             </div>
           </div>
           <div style="margin-top:14px;display:flex;justify-content:flex-end">
             <button class="btn btn-primary" id="set-save-btn">保存所有设置</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><h2 class="card-title">安全、关于与版本信息</h2></div>
+          <div style="font-size:13px;line-height:1.8">
+            <div><strong>软件版本：</strong><span class="mono">v${esc(state.version)}</span></div>
+            <div><strong>作者信息：</strong>${esc(state.author)}</div>
+            <div><strong>版权声明：</strong>${esc(state.copyright)}</div>
+            <div><strong>凭据加密：</strong>登录密码采用 <code>bcrypt</code> 单向加盐哈希；设备凭据与 API Key 采用 <code>Fernet</code> 对称加密（当前主密钥来源：${esc((state.keySource && state.keySource.label) || "本地密钥文件")}）。</div>
           </div>
         </div>
 
@@ -1970,6 +2443,8 @@ function renderSettings(root) {
         system_prompt: document.getElementById("ai-prompt").value,
       },
       ipmitool_path: document.getElementById("set-ipmitool").value.trim(),
+      listen_host: document.getElementById("set-host").value.trim() || "127.0.0.1",
+      listen_port: Number(document.getElementById("set-port").value || 8999),
       default_inspector_name: document.getElementById("set-inspector").value.trim() || "运维工程师",
       default_concurrency: Number(document.getElementById("set-conc").value || 5),
       default_timeout: Number(document.getElementById("set-timeout").value || 25),
@@ -2008,7 +2483,8 @@ function renderSettings(root) {
     e.target.value = "";
   };
   document.getElementById("tpl-reset-word").onclick = async () => {
-    if (!confirm("确定重置为系统默认 Word 报告模版？")) return;
+    const ok = await confirmDialog({ title: "恢复默认模版", message: "确定重置为系统默认 Word 报告模版？", confirmText: "确认重置", danger: false });
+    if (!ok) return;
     try {
       await api("/api/templates/report-word/reset", { method: "POST" });
       toast("已恢复默认 Word 报告模版");
@@ -2030,7 +2506,12 @@ function openCustomerModal(existing = null) {
     [
       ...(isEdit ? [{
         label: "删除客户", cls: "btn-danger", onClick: async () => {
-          if (!confirm(`确定删除客户「${existing.name}」及其 device_list.json 和报告？`)) return;
+          const ok = await confirmDialog({
+            title: "确认删除客户",
+            message: `确定删除客户「${existing.name}」及其 device_list.json 和报告？删除后不可恢复。`,
+            confirmText: "确认删除",
+          });
+          if (!ok) return;
           try {
             await api(`/api/customers/${enc(existing.name)}?delete_logs=false`, { method: "DELETE" });
             closeModal();
@@ -2074,7 +2555,7 @@ function openCustomerModal(existing = null) {
 
 function openDeviceModal(existing = null) {
   const isEdit = !!existing;
-  const d = existing || { device_type: "server", vendor: "Dell", preferred_protocols: [...DEFAULT_PROTOCOLS_BY_TYPE.server], redfish_port: 443, ipmi_port: 623, ssh_port: 22, enabled: true };
+  const d = existing || { device_type: "server", vendor: "Dell", storage_family: "auto", preferred_protocols: [...DEFAULT_PROTOCOLS_BY_TYPE.server], api_port: 443, redfish_port: 443, ipmi_port: 623, ssh_port: 22, enabled: true };
   const protos = d.preferred_protocols && d.preferred_protocols.length ? d.preferred_protocols : (DEFAULT_PROTOCOLS_BY_TYPE[d.device_type] || ["ssh"]);
   openModal(
     isEdit ? `编辑设备：${d.name}` : "添加设备",
@@ -2093,7 +2574,8 @@ function openDeviceModal(existing = null) {
       <div class="section-label">连接协议与账号密码（编辑时密码留空保持不变）</div>
       <div class="field span-2">
         <label>首选协议</label>
-        <div style="display:flex;gap:14px;padding-top:6px">
+        <div style="display:flex;gap:14px;padding-top:6px;flex-wrap:wrap">
+          <label><input type="checkbox" class="md-proto" value="api" ${protos.includes("api") ? "checked" : ""} /> REST API</label>
           <label><input type="checkbox" class="md-proto" value="redfish" ${protos.includes("redfish") ? "checked" : ""} /> Redfish</label>
           <label><input type="checkbox" class="md-proto" value="ipmi" ${protos.includes("ipmi") ? "checked" : ""} /> IPMI</label>
           <label><input type="checkbox" class="md-proto" value="ssh" ${protos.includes("ssh") ? "checked" : ""} /> SSH</label>
@@ -2106,6 +2588,11 @@ function openDeviceModal(existing = null) {
           ${state.tools.map(t => `<option value="${esc(t.id)}" ${d.default_tool_id === t.id ? "selected" : ""}>${esc(t.name)} (${esc(t.protocol)})</option>`).join("")}
         </select>
       </div>
+
+      <div class="field"><label>存储 API 系列（存储设备适用）</label><select id="md-storage-fam">${STORAGE_FAMILIES.map(([k, v]) => `<option value="${k}" ${(d.storage_family || "auto") === k ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></div>
+      <div class="field"><label>存储 API 端口</label><input type="number" id="md-api-port" value="${d.api_port || 443}" placeholder="443 / DSM 3033 / CM 23451" /></div>
+      <div class="field"><label>存储 API 用户名（留空复用 Redfish/SSH）</label><input type="text" id="md-api-user" value="${esc(d.api_user || "")}" /></div>
+      <div class="field"><label>存储 API 密码 ${d.has_api_password ? "✓已设" : ""}</label><input type="password" id="md-api-pwd" placeholder="${d.has_api_password ? "留空保持原密码" : "留空复用 Redfish/SSH 密码"}" /></div>
 
       <div class="field"><label>Redfish 端口</label><input type="number" id="md-rf-port" value="${d.redfish_port || 443}" /></div>
       <div class="field"><label>Redfish 用户名</label><input type="text" id="md-rf-user" value="${esc(d.redfish_user || "")}" /></div>
@@ -2121,8 +2608,76 @@ function openDeviceModal(existing = null) {
 
       <div class="field"><label>Enable 密码（交换机可选）</label><input type="password" id="md-en-pwd" placeholder="${d.has_ssh_enable_password ? "留空保持原密码" : ""}" /></div>
       <div class="field span-2"><label>备注</label><input type="text" id="md-notes" value="${esc(d.notes || "")}" /></div>
+      <div class="field span-3" id="md-check-box" style="display:none"></div>
     </div>`,
     [
+      {
+        label: "验证通讯", cls: "btn-teal", onClick: async (btn) => {
+          const box = document.getElementById("md-check-box");
+          const checkPayload = {
+            device_id: isEdit ? d.id : null,
+            name: document.getElementById("md-name").value.trim(),
+            ip: document.getElementById("md-ip").value.trim(),
+            bmc_ip: document.getElementById("md-bmc").value.trim(),
+            device_type: document.getElementById("md-type").value,
+            vendor: document.getElementById("md-vendor").value,
+            preferred_protocols: [...document.querySelectorAll(".md-proto:checked")].map(x => x.value),
+            storage_family: document.getElementById("md-storage-fam").value,
+            api_port: Number(document.getElementById("md-api-port").value || 443),
+            api_user: document.getElementById("md-api-user").value.trim(),
+            api_password: document.getElementById("md-api-pwd").value,
+            redfish_port: Number(document.getElementById("md-rf-port").value || 443),
+            redfish_user: document.getElementById("md-rf-user").value.trim(),
+            redfish_password: document.getElementById("md-rf-pwd").value,
+            ipmi_port: Number(document.getElementById("md-ipmi-port").value || 623),
+            ipmi_user: document.getElementById("md-ipmi-user").value.trim(),
+            ipmi_password: document.getElementById("md-ipmi-pwd").value,
+            ssh_port: Number(document.getElementById("md-ssh-port").value || 22),
+            ssh_user: document.getElementById("md-ssh-user").value.trim(),
+            ssh_password: document.getElementById("md-ssh-pwd").value,
+            ssh_enable_password: document.getElementById("md-en-pwd").value,
+            timeout: 12,
+          };
+          if (!checkPayload.bmc_ip && !checkPayload.ip) {
+            return toast("请先填写 BMC / 带外 IP 或管理 IP", "warn");
+          }
+          btn.disabled = true;
+          btn.textContent = "验证中...";
+          if (box) {
+            box.style.display = "block";
+            box.innerHTML = `<div class="check-result-box">正在探测端口与认证信息...</div>`;
+          }
+          try {
+            const res = await api(`/api/customers/${enc(state.currentCustomer)}/devices/check-one`, {
+              method: "POST",
+              json: checkPayload,
+            });
+            const r = res.result;
+            const infoParts = [
+              `<strong>${esc(CHECK_LABELS[r.status] || r.status)}</strong>`,
+              r.protocol ? `协议：${esc(r.protocol)}` : "",
+              r.elapsed_ms != null ? `耗时：${r.elapsed_ms}ms` : "",
+              r.vendor ? `厂商：${esc(r.vendor)}` : "",
+              r.model ? `型号：${esc(r.model)}` : "",
+              r.serial_number ? `序列号：${esc(r.serial_number)}` : "",
+              r.bmc_version ? `BMC：${esc(r.bmc_version)}` : "",
+            ].filter(Boolean).join(" · ");
+            if (box) {
+              box.innerHTML = `<div class="check-result-box ${esc(r.status)}">${infoParts}${r.error ? `<div style="margin-top:4px">${esc(r.error)}</div>` : ""}</div>`;
+            }
+            if (r.status === "online") {
+              if (r.model && !document.getElementById("md-model").value.trim()) document.getElementById("md-model").value = r.model;
+              if (r.serial_number && !document.getElementById("md-sn").value.trim()) document.getElementById("md-sn").value = r.serial_number;
+              if (r.vendor && VENDORS.includes(r.vendor) && document.getElementById("md-vendor").value === "通用") document.getElementById("md-vendor").value = r.vendor;
+            }
+          } catch (err) {
+            if (box) box.innerHTML = `<div class="check-result-box auth_failed">${esc(err.message)}</div>`;
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "验证通讯";
+          }
+        }
+      },
       { label: "取消" },
       {
         label: isEdit ? "保存修改" : "添加设备", cls: "btn-primary", onClick: async () => {
@@ -2138,6 +2693,10 @@ function openDeviceModal(existing = null) {
             location: document.getElementById("md-loc").value.trim(),
             preferred_protocols: [...document.querySelectorAll(".md-proto:checked")].map(x => x.value),
             default_tool_id: document.getElementById("md-tool").value,
+            storage_family: document.getElementById("md-storage-fam").value,
+            api_port: Number(document.getElementById("md-api-port").value || 443),
+            api_user: document.getElementById("md-api-user").value.trim(),
+            api_password: document.getElementById("md-api-pwd").value,
             redfish_port: Number(document.getElementById("md-rf-port").value || 443),
             redfish_user: document.getElementById("md-rf-user").value.trim(),
             redfish_password: document.getElementById("md-rf-pwd").value,
@@ -2634,36 +3193,47 @@ function openToolEditor(existing) {
   };
 }
 
-function openAnalyzeModal(defaultDate, defaultTime) {
+function openAnalyzeModal(defaultDate, defaultTime, selectedBatchKeys = null) {
   const aiEnabled = !!(state.settings && state.settings.ai && state.settings.ai.enabled);
+  const preselected = Array.isArray(selectedBatchKeys) && selectedBatchKeys.length
+    ? selectedBatchKeys
+    : (defaultDate && defaultTime ? [`${defaultDate}|${defaultTime}`] : []);
+  const isMerge = preselected.length > 1;
   openModal(
-    `分析巡检结果并生成 Word 报告`,
+    isMerge ? `合并生成巡检报告（已选 ${preselected.length} 批）` : "生成巡检报告 (Word + Markdown)",
     `<div class="form-grid">
       <div class="field span-2">
-        <label>选择巡检批次</label>
-        <select id="an-batch">
-          ${state.logs.map(r => `<option value="${esc(r.date_str)}|${esc(r.time_str)}" ${r.date_str === defaultDate && r.time_str === defaultTime ? "selected" : ""}>${esc(r.date_str)} ${esc(r.time_str.replace(/-/g, ":"))} (${r.total} 台设备)</option>`).join("")}
-        </select>
+        <label>${isMerge ? "将合并以下批次（按时间顺序，重复设备以最新结果为准）" : "选择巡检批次"}</label>
+        ${isMerge
+          ? `<div style="padding:8px 10px;border:1px solid var(--border);border-radius:7px;background:var(--surface-2);font-size:12.5px" class="mono">${preselected.map(k => esc(k.replace("|", " "))).join("<br>")}</div>`
+          : `<select id="an-batch">
+              ${state.logs.map(r => `<option value="${esc(r.date_str)}|${esc(r.time_str)}" ${r.date_str === defaultDate && r.time_str === defaultTime ? "selected" : ""}>${esc(r.date_str)} ${esc(r.time_str.replace(/-/g, ":"))} (${r.total} 台设备)</option>`).join("")}
+            </select>`}
       </div>
       <div class="field"><label>报告标题</label><input type="text" id="an-title" value="${esc(state.currentCustomer)} 机房设备巡检报告" /></div>
       <div class="field"><label>巡检人</label><input type="text" id="an-inspector" value="${esc((state.settings && state.settings.default_inspector_name) || "运维工程师")}" /></div>
-      <div class="field span-2"><label><input type="checkbox" id="an-use-ai" ${aiEnabled ? "checked" : ""} /> 调用大模型 AI 辅助研判并润色总结（未配置或失败时自动回退本地规则引擎）</label></div>
-      <div class="field span-2"><label>附加分析要求（可选）</label><textarea id="an-prompt" rows="2" placeholder="如：重点关注硬盘预故障与电源冗余问题，给出月度巡检对比建议"></textarea></div>
+      <div class="field span-2"><label><input type="checkbox" id="an-use-ai" ${aiEnabled ? "checked" : ""} /> 使用大模型润色汇总（关闭或失败时自动使用本地规则）</label></div>
+      <div class="field span-2"><label>附加要求（可选）</label><textarea id="an-prompt" rows="2" placeholder="如：重点关注硬盘预故障与电源冗余问题"></textarea></div>
     </div>`,
     [
       { label: "取消" },
       {
-        label: "开始分析并生成 Word", cls: "btn-primary", onClick: async (btn) => {
-          const [date_str, time_str] = document.getElementById("an-batch").value.split("|");
+        label: isMerge ? "合并并生成报告" : "生成报告", cls: "btn-primary", onClick: async (btn) => {
+          const keys = isMerge ? preselected : [document.getElementById("an-batch").value];
+          const batches = keys.map(k => {
+            const [date_str, time_str] = k.split("|");
+            return { date_str, time_str };
+          });
           btn.disabled = true;
-          btn.textContent = "分析生成中...";
+          btn.textContent = "生成中...";
           try {
             const res = await api("/api/reports/analyze", {
               method: "POST",
               json: {
                 customer_name: state.currentCustomer,
-                date_str,
-                time_str,
+                date_str: batches[0].date_str,
+                time_str: batches[0].time_str,
+                batches,
                 use_ai: document.getElementById("an-use-ai").checked,
                 inspector_name: document.getElementById("an-inspector").value.trim() || "运维工程师",
                 report_title: document.getElementById("an-title").value.trim(),
@@ -2671,19 +3241,336 @@ function openAnalyzeModal(defaultDate, defaultTime) {
               },
             });
             closeModal();
-            toast(`报告已生成至 ${res.report.report_dir}`);
+            toast(`报告已生成（Word + Markdown）：${res.report.report_dir}`);
             await loadCustomersOnly();
             await loadCustomerData(state.currentCustomer);
             switchView("reports");
           } catch (err) {
             toast(err.message, "err");
             btn.disabled = false;
-            btn.textContent = "开始分析并生成 Word";
+            btn.textContent = isMerge ? "合并并生成报告" : "生成报告";
           }
         }
       }
     ]
   );
+}
+
+// ---------- View 8: Users & RBAC ----------
+async function renderUsers(root) {
+  setHeader("用户与权限", "data/_system/users.json（bcrypt 哈希存储）");
+  if (!hasPerm("can_manage_users")) {
+    root.innerHTML = `<div class="card empty-state"><h3>无权限访问</h3><p>仅系统管理员可管理用户与权限。</p></div>`;
+    return;
+  }
+  root.innerHTML = `<div class="card"><div class="muted">正在加载用户列表...</div></div>`;
+  try {
+    const data = await api("/api/users");
+    state.users = data.users || [];
+  } catch (err) {
+    root.innerHTML = `<div class="card empty-state"><h3>加载失败</h3><p>${esc(err.message)}</p></div>`;
+    return;
+  }
+  root.innerHTML = `
+    <div class="card">
+      <div class="toolbar">
+        <div>
+          <h2 class="card-title">账号与权限管理</h2>
+          <p class="card-subtitle">支持按客户隔离可见数据，以及精细控制巡检、编辑、删除等操作权限。登录密码采用 bcrypt 单向加盐哈希存储。</p>
+        </div>
+        <button class="btn btn-primary" id="usr-add-btn">+ 新增用户</button>
+      </div>
+      <div class="table-wrap" style="margin-top:12px">
+        <table>
+          <thead>
+            <tr>
+              <th>用户名</th>
+              <th>显示名</th>
+              <th>角色</th>
+              <th>状态</th>
+              <th>允许访问的客户</th>
+              <th>权限</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${state.users.map(u => {
+              const custTxt = u.role === "admin" || (u.allowed_customers || []).includes("*")
+                ? "全部客户"
+                : ((u.allowed_customers || []).length ? u.allowed_customers.join("、") : "（未授权）");
+              const perms = u.role === "admin"
+                ? ["全部权限"]
+                : Object.entries(PERM_LABELS).filter(([k]) => u[k]).map(([, lbl]) => lbl.split("（")[0]);
+              return `
+                <tr>
+                  <td class="mono"><strong>${esc(u.username)}</strong></td>
+                  <td>${esc(u.display_name || "-")}</td>
+                  <td><span class="badge ${u.role === "admin" ? "badge-info" : (u.role === "operator" ? "badge-healthy" : "badge-unknown")}">${esc(ROLE_LABELS[u.role] || u.role)}</span></td>
+                  <td><span class="badge ${u.enabled ? "badge-healthy" : "badge-critical"}">${u.enabled ? "启用" : "禁用"}</span></td>
+                  <td style="max-width:220px;font-size:12.5px">${esc(custTxt)}</td>
+                  <td style="max-width:260px;font-size:12px">${perms.length ? perms.map(p => `<span class="badge badge-proto">${esc(p)}</span>`).join(" ") : `<span class="muted">仅只读查看</span>`}</td>
+                  <td style="white-space:nowrap">
+                    <button class="btn btn-sm" data-usr-edit="${esc(u.username)}">编辑</button>
+                    <button class="btn btn-sm" data-usr-pwd="${esc(u.username)}">重置密码</button>
+                    ${u.username !== "admin" ? `<button class="btn btn-sm btn-danger" data-usr-del="${esc(u.username)}">删</button>` : ""}
+                  </td>
+                </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  document.getElementById("usr-add-btn").onclick = () => openUserModal(null);
+  root.querySelectorAll("[data-usr-edit]").forEach(b => {
+    b.onclick = () => openUserModal(state.users.find(x => x.username === b.dataset.usrEdit));
+  });
+  root.querySelectorAll("[data-usr-pwd]").forEach(b => {
+    b.onclick = () => openResetPasswordModal(b.dataset.usrPwd);
+  });
+  root.querySelectorAll("[data-usr-del]").forEach(b => {
+    b.onclick = async () => {
+      const uname = b.dataset.usrDel;
+      const ok = await confirmDialog({
+        title: "确认删除用户",
+        message: `确定删除用户「${uname}」？删除后其登录会话将立即失效。`,
+        confirmText: "确认删除",
+      });
+      if (!ok) return;
+      try {
+        await api(`/api/users/${enc(uname)}`, { method: "DELETE" });
+        toast(`用户 ${uname} 已删除`);
+        renderUsers(root);
+      } catch (err) { toast(err.message, "err"); }
+    };
+  });
+}
+
+function openUserModal(existing = null) {
+  const isEdit = !!existing;
+  const u = existing || { username: "", display_name: "", role: "operator", enabled: true, allowed_customers: [], can_inspect: true, can_delete: false, can_manage_devices: true, can_manage_reports: true, can_manage_tools: false, can_manage_settings: false, can_manage_users: false };
+  const allCustNames = state.customers.map(c => c.name);
+  const hasAll = u.role === "admin" || (u.allowed_customers || []).includes("*");
+  const isBuiltInAdmin = isEdit && u.username === "admin";
+
+  openModal(
+    isEdit ? `编辑用户：${u.username}` : "新增用户",
+    `<div class="form-grid">
+      <div class="field"><label>用户名*</label><input type="text" id="mu-name" value="${esc(u.username)}" ${isEdit ? "disabled" : ""} placeholder="如：zhangsan" /></div>
+      <div class="field"><label>显示名称</label><input type="text" id="mu-disp" value="${esc(u.display_name || "")}" placeholder="如：张工" /></div>
+      ${isEdit ? "" : `<div class="field span-2"><label>初始密码*（至少 6 位）</label><input type="password" id="mu-pwd" placeholder="至少 6 位密码" /></div>`}
+      <div class="field"><label>角色预设</label>
+        <select id="mu-role" ${isBuiltInAdmin ? "disabled" : ""}>
+          <option value="viewer" ${u.role === "viewer" ? "selected" : ""}>只读访客（仅查看/下载）</option>
+          <option value="operator" ${u.role === "operator" ? "selected" : ""}>巡检操作员（默认不可删）</option>
+          <option value="admin" ${u.role === "admin" ? "selected" : ""}>系统管理员（全部权限）</option>
+        </select>
+      </div>
+      <div class="field" style="justify-content:flex-end"><label><input type="checkbox" id="mu-enabled" ${u.enabled !== false ? "checked" : ""} ${isBuiltInAdmin ? "disabled" : ""} /> 启用账号</label></div>
+      <div class="field span-2">
+        <label>客户数据访问范围</label>
+        <div style="margin-bottom:6px"><label><input type="checkbox" id="mu-cust-all" ${hasAll ? "checked" : ""} ${isBuiltInAdmin ? "disabled" : ""} /> 允许访问全部客户（含未来新建客户）</label></div>
+        <div class="cust-scope-list" id="mu-cust-list">
+          ${allCustNames.length ? allCustNames.map(cn => `<label><input type="checkbox" class="mu-cust-chk" value="${esc(cn)}" ${(u.allowed_customers || []).includes(cn) ? "checked" : ""} ${hasAll || isBuiltInAdmin ? "disabled" : ""} /> ${esc(cn)}</label>`).join("") : `<span class="muted">暂无客户</span>`}
+        </div>
+      </div>
+      <div class="field span-2">
+        <label>细粒度操作权限</label>
+        <div class="perm-grid">
+          ${Object.entries(PERM_LABELS).map(([k, lbl]) => `<label><input type="checkbox" class="mu-perm" data-perm="${k}" ${u[k] || u.role === "admin" ? "checked" : ""} ${isBuiltInAdmin ? "disabled" : ""} /> ${esc(lbl)}</label>`).join("")}
+        </div>
+      </div>
+    </div>`,
+    [
+      { label: "取消" },
+      {
+        label: isEdit ? "保存" : "创建用户", cls: "btn-primary", onClick: async () => {
+          const role = document.getElementById("mu-role").value;
+          const allChecked = document.getElementById("mu-cust-all").checked;
+          const allowed_customers = allChecked ? ["*"] : [...document.querySelectorAll(".mu-cust-chk:checked")].map(x => x.value);
+          const body = {
+            display_name: document.getElementById("mu-disp").value.trim(),
+            role,
+            enabled: document.getElementById("mu-enabled").checked,
+            allowed_customers,
+          };
+          document.querySelectorAll(".mu-perm").forEach(chk => { body[chk.dataset.perm] = chk.checked; });
+          try {
+            if (isEdit) {
+              await api(`/api/users/${enc(u.username)}`, { method: "PUT", json: body });
+              toast("用户权限已更新");
+            } else {
+              body.username = document.getElementById("mu-name").value.trim();
+              body.password = document.getElementById("mu-pwd").value;
+              await api("/api/users", { method: "POST", json: body });
+              toast(`已创建用户 ${body.username}`);
+            }
+            closeModal();
+            renderUsers(document.getElementById("view-root"));
+          } catch (err) { toast(err.message, "err"); }
+        }
+      }
+    ]
+  );
+
+  const custAllChk = document.getElementById("mu-cust-all");
+  const syncCustList = () => {
+    const dis = custAllChk.checked || isBuiltInAdmin;
+    document.querySelectorAll(".mu-cust-chk").forEach(c => { c.disabled = dis; });
+  };
+  if (custAllChk) custAllChk.onchange = syncCustList;
+  const roleSel = document.getElementById("mu-role");
+  if (roleSel && !isBuiltInAdmin) {
+    roleSel.onchange = () => {
+      const r = roleSel.value;
+      const presets = r === "admin"
+        ? { can_inspect: true, can_delete: true, can_manage_devices: true, can_manage_reports: true, can_manage_tools: true, can_manage_settings: true, can_manage_users: true }
+        : (r === "operator"
+          ? { can_inspect: true, can_delete: false, can_manage_devices: true, can_manage_reports: true, can_manage_tools: false, can_manage_settings: false, can_manage_users: false }
+          : { can_inspect: false, can_delete: false, can_manage_devices: false, can_manage_reports: false, can_manage_tools: false, can_manage_settings: false, can_manage_users: false });
+      document.querySelectorAll(".mu-perm").forEach(chk => { chk.checked = !!presets[chk.dataset.perm]; });
+      if (r === "admin") { custAllChk.checked = true; syncCustList(); }
+    };
+  }
+}
+
+function openResetPasswordModal(username) {
+  openModal(
+    `重置密码 · ${username}`,
+    `<div class="form-grid">
+      <div class="field span-2"><label>新密码（至少 6 位）</label><input type="password" id="rp-pwd" placeholder="输入新密码" /></div>
+      <div class="field span-2"><label>确认新密码</label><input type="password" id="rp-pwd2" placeholder="再次输入新密码" /></div>
+    </div>`,
+    [
+      { label: "取消" },
+      {
+        label: "确认重置", cls: "btn-primary", onClick: async () => {
+          const p1 = document.getElementById("rp-pwd").value;
+          const p2 = document.getElementById("rp-pwd2").value;
+          if (p1 !== p2) return toast("两次输入的密码不一致", "warn");
+          try {
+            await api(`/api/users/${enc(username)}/reset-password`, { method: "POST", json: { new_password: p1 } });
+            closeModal();
+            toast(`已重置 ${username} 的密码`);
+          } catch (err) { toast(err.message, "err"); }
+        }
+      }
+    ]
+  );
+}
+
+function openChangePasswordModal() {
+  openModal(
+    "修改本人登录密码",
+    `<div class="form-grid">
+      <div class="field span-2"><label>当前密码</label><input type="password" id="cp-old" /></div>
+      <div class="field span-2"><label>新密码（至少 6 位）</label><input type="password" id="cp-new" /></div>
+      <div class="field span-2"><label>确认新密码</label><input type="password" id="cp-new2" /></div>
+    </div>`,
+    [
+      { label: "取消" },
+      {
+        label: "确认修改", cls: "btn-primary", onClick: async () => {
+          const old_password = document.getElementById("cp-old").value;
+          const new_password = document.getElementById("cp-new").value;
+          const confirm_pwd = document.getElementById("cp-new2").value;
+          if (new_password !== confirm_pwd) return toast("两次输入的新密码不一致", "warn");
+          try {
+            await api("/api/auth/change-password", { method: "POST", json: { old_password, new_password } });
+            closeModal();
+            toast("密码已修改");
+          } catch (err) { toast(err.message, "err"); }
+        }
+      }
+    ]
+  );
+}
+
+// ---------- View 9: Help Docs ----------
+async function renderHelp(root) {
+  setHeader("帮助文档", "docs/HELP.md");
+  if (!state.helpMarkdown) {
+    root.innerHTML = `<div class="card"><div class="muted">正在加载帮助文档...</div></div>`;
+    try {
+      const data = await api("/api/help");
+      state.helpMarkdown = data.content || "";
+    } catch (err) {
+      root.innerHTML = `<div class="card empty-state"><h3>加载帮助文档失败</h3><p>${esc(err.message)}</p></div>`;
+      return;
+    }
+  }
+  root.innerHTML = `<div class="card"><div class="md-preview">${renderMarkdownSafe(state.helpMarkdown)}</div></div>`;
+}
+
+// ---------- Auth Overlay ----------
+function showAuthOverlay(setupRequired) {
+  const overlay = document.getElementById("auth-overlay");
+  const titleEl = document.getElementById("auth-title");
+  const subEl = document.getElementById("auth-subtitle");
+  const host = document.getElementById("auth-form-host");
+  document.getElementById("auth-version-meta").textContent = `v${state.version}`;
+  document.getElementById("auth-author-meta").textContent = state.author;
+  document.getElementById("auth-copyright-meta").textContent = state.copyright;
+  overlay.classList.remove("hidden");
+
+  if (setupRequired) {
+    titleEl.textContent = "首次启动 · 初始化管理员";
+    subEl.textContent = "请为内置账号 admin 设置登录密码（至少 6 位）";
+    host.innerHTML = `
+      <form id="auth-setup-form" class="form-grid" style="grid-template-columns:1fr">
+        <div class="field"><label>管理员账号</label><input type="text" value="admin" disabled /></div>
+        <div class="field"><label>设置密码</label><input type="password" id="setup-pwd1" required minlength="6" autocomplete="new-password" placeholder="至少 6 位" /></div>
+        <div class="field"><label>确认密码</label><input type="password" id="setup-pwd2" required minlength="6" autocomplete="new-password" placeholder="再次输入密码" /></div>
+        <button type="submit" class="btn btn-primary" style="width:100%;margin-top:6px">设置密码并进入平台</button>
+        <div id="auth-err" class="auth-err hidden"></div>
+      </form>`;
+    document.getElementById("auth-setup-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const p1 = document.getElementById("setup-pwd1").value;
+      const p2 = document.getElementById("setup-pwd2").value;
+      const errBox = document.getElementById("auth-err");
+      if (p1 !== p2) {
+        errBox.textContent = "两次输入的密码不一致";
+        errBox.classList.remove("hidden");
+        return;
+      }
+      try {
+        const res = await api("/api/auth/setup", { method: "POST", json: { password: p1 } });
+        state.currentUser = res.user;
+        overlay.classList.add("hidden");
+        await loadBootstrap();
+        toast("管理员密码初始化完成");
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove("hidden");
+      }
+    };
+  } else {
+    titleEl.textContent = "登录 InspectTool";
+    subEl.textContent = "机房设备巡检平台 · 请输入账号与密码";
+    host.innerHTML = `
+      <form id="auth-login-form" class="form-grid" style="grid-template-columns:1fr">
+        <div class="field"><label>用户名</label><input type="text" id="login-user" required autocomplete="username" value="admin" /></div>
+        <div class="field"><label>密码</label><input type="password" id="login-pwd" required autocomplete="current-password" placeholder="请输入登录密码" /></div>
+        <button type="submit" class="btn btn-primary" style="width:100%;margin-top:6px">登录</button>
+        <div id="auth-err" class="auth-err hidden"></div>
+      </form>`;
+    document.getElementById("auth-login-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const username = document.getElementById("login-user").value.trim();
+      const password = document.getElementById("login-pwd").value;
+      const errBox = document.getElementById("auth-err");
+      try {
+        const res = await api("/api/auth/login", { method: "POST", json: { username, password } });
+        state.currentUser = res.user;
+        overlay.classList.add("hidden");
+        await loadBootstrap();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove("hidden");
+      }
+    };
+  }
 }
 
 // ---------- Wire Global Events ----------
@@ -2704,15 +3591,43 @@ function initApp() {
     state.selectedDeviceIds.clear();
     state.inspectDeviceIds.clear();
     state.selectedLogEntries.clear();
+    state.selectedReportBatches.clear();
     await loadCustomerData(state.currentCustomer);
     renderView();
   };
   document.getElementById("btn-quick-customer").onclick = () => openCustomerModal();
+  document.getElementById("btn-change-pwd").onclick = () => openChangePasswordModal();
+  document.getElementById("btn-logout").onclick = async () => {
+    try { await api("/api/auth/logout", { method: "POST" }); } catch {}
+    state.currentUser = null;
+    state.customers = [];
+    state.devices = [];
+    state.logs = [];
+    state.reports = [];
+    syncUserUI();
+    showAuthOverlay(false);
+  };
   document.getElementById("modal-close").onclick = closeModal;
   document.getElementById("modal-backdrop").onclick = (e) => {
     if (e.target.id === "modal-backdrop") closeModal();
   };
-  loadBootstrap().catch(err => toast(`初始化失败：${err.message}`, "err"));
+
+  api("/api/auth/status")
+    .then(async (st) => {
+      state.version = st.version || state.version;
+      state.author = st.author || state.author;
+      state.copyright = st.copyright || state.copyright;
+      state.keySource = st.key_source || null;
+      if (st.setup_required) {
+        showAuthOverlay(true);
+      } else if (!st.authenticated) {
+        showAuthOverlay(false);
+      } else {
+        state.currentUser = st.user;
+        await loadBootstrap();
+      }
+    })
+    .catch(err => toast(`初始化失败：${err.message}`, "err"));
 }
 
 document.addEventListener("DOMContentLoaded", initApp);

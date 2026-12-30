@@ -36,9 +36,9 @@ d:\Inspecttool\
 
 1. 双击运行根目录下的 [start.bat](start.bat)（或执行下面命令）：
    ```powershell
-   d:\Inspecttool\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+   d:\Inspecttool\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8999
    ```
-2. 浏览器访问 `http://127.0.0.1:8080`。
+2. 浏览器访问 `http://127.0.0.1:8999`（首次登录需为内置管理员 `admin` 设置密码）。
 3. 首次体验可在「总览仪表盘」点击 **生成演示客户与模拟日志**，即可完整测试设备查看、日志预览、ZIP 打包与 Word 报告生成。
 
 ## 关键说明
@@ -47,6 +47,13 @@ d:\Inspecttool\
 - **AI 分析配置**：在「系统与模版设置」中可一键填入 DeepSeek / 通义千问 / 智谱 / 本地 Ollama / OpenAI 的 API Base URL 与模型名，填写 API Key 并测试连接。未启用或调用失败时，自动使用内置健康规则引擎生成报告。
 - **自定义 Word 报告模版**：可在「系统与模版设置」下载默认模版修改排版样式，再上传替换。保留 `{{report_title}}`、`{{customer_name}}`、`{{inspection_date}}`、`{{executive_summary}}` 等占位符及 `{{TABLE_DEVICE_LIST}}`、`{{CHARTS_OVERVIEW}}`、`{{TABLE_DEVICE_SUMMARY}}`、`{{TABLE_ANOMALIES}}`、`{{SECTION_RECOMMENDATIONS}}`、`{{SECTION_DEVICE_DETAILS}}` 区块标记即可自动填充。
 - **自定义巡检指令集**：可在 Web 页面「巡检指令集」克隆/编辑，或直接修改 `data/inspect/tools/*.json`。
+
+## 作者与版权
+
+- 版本：`v0.3.0`（详见 [CHANGELOG.md](CHANGELOG.md) 与内置帮助 [docs/HELP.md](docs/HELP.md)）
+- 作者：`lxlwork1028`
+- 版权：`© 2026 lxlwork1028. All Rights Reserved.`（仅供授权运维巡检使用）
+- 说明：本工具为单实例设计，请勿同时启动多个实例读写同一 `data/` 目录。
 
 ## 在反重力中持续迭代
 

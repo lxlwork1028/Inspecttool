@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import threading
 import time
@@ -13,6 +14,7 @@ from typing import Any
 import paramiko
 
 from app.config import customer_log_dir
+from app.logging_setup import get_logger
 from app.services.bundle_analyzer import parse_single_bundle
 from app.services.protocols.base import redact_secrets, target_mgmt_ip
 from app.services.protocols.redfish_client import open_redfish
@@ -25,8 +27,21 @@ from app.services.storage import (
     write_json_atomic,
 )
 
+_LOG = get_logger("diag_collect")
 _LOCK = threading.RLock()
 _DIAG_JOBS: dict[str, dict[str, Any]] = {}
+_MAX_JOBS = 100
+
+
+def _prune_jobs_unsafe() -> None:
+    if len(_DIAG_JOBS) <= _MAX_JOBS:
+        return
+    finished = sorted(
+        ((k, v) for k, v in _DIAG_JOBS.items() if v.get("status") != "running"),
+        key=lambda kv: kv[1].get("finished_at") or kv[1].get("started_at") or "",
+    )
+    for k, _ in finished[: len(_DIAG_JOBS) - _MAX_JOBS]:
+        _DIAG_JOBS.pop(k, None)
 
 _DIAG_FILE_RE = re.compile(r"((?:flash|cfa\d*|disk\d*|hdd\d*):[/\\]?[\w.\-/\\]+\.(?:tar\.gz|tgz|diag|zip|txt|log))", re.I)
 
@@ -48,7 +63,7 @@ def _device_secrets(device: dict[str, Any]) -> list[str]:
 def get_diag_job(job_id: str) -> dict[str, Any] | None:
     with _LOCK:
         job = _DIAG_JOBS.get(job_id)
-        return dict(job) if job else None
+        return copy.deepcopy(job) if job else None
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +173,7 @@ def _collect_single_oob(
 ) -> dict[str, Any]:
     secrets = _device_secrets(device) if redact_logs else []
     ip = target_mgmt_ip(device, "redfish")
-    safe_dev = f"{_safe_filename(device.get('name', 'srv'))}_{_safe_filename(ip or device['id'])}"
+    safe_dev = f"{_safe_filename(device.get('name', 'srv'))}_{_safe_filename(ip or 'noip')}_{_safe_filename(str(device['id']))}"
     dump_saved: Path | None = None
     note_msgs: list[str] = []
     plaintext_cmds: list[dict[str, Any]] = []
@@ -301,8 +316,11 @@ def start_oob_collect_job(
     all_devs = list_devices(safe_customer)
     if device_ids:
         id_set = set(device_ids)
+        found_ids = {d["id"] for d in all_devs}
+        missing_ids = [did for did in device_ids if did not in found_ids]
         targets = [d for d in all_devs if d["id"] in id_set]
     else:
+        missing_ids = []
         targets = [d for d in all_devs if d.get("device_type") == "server" and d.get("redfish_user")]
     if not targets:
         raise ValueError("未找到可执行带外抓取的服务器（请确认已勾选设备并配置 Redfish 账号）")
@@ -333,70 +351,85 @@ def start_oob_collect_job(
         "failed": 0,
         "started_at": now_iso(),
         "finished_at": "",
+        "skipped": 0,
+        "missing_device_ids": missing_ids,
         "devices": [],
         "report_result": None,
         "error": "",
     }
     with _LOCK:
+        _prune_jobs_unsafe()
         _DIAG_JOBS[job_id] = job
 
     def _run() -> None:
-        manifest_devices = []
-        for dev in targets:
-            secrets = _device_secrets(dev) if settings.redact_secrets_in_logs else []
-            try:
-                rec = _collect_single_oob(dev, dumps_dir, run_dir, custom_action_uri, custom_body, timeout, include_plaintext_fallback, settings.redact_secrets_in_logs)
-                st = rec.get("status", "failed")
-                summary = {
-                    "device_id": dev["id"],
-                    "device_name": dev.get("name", ""),
-                    "ip": dev.get("ip", ""),
-                    "status": st,
-                    "note": rec.get("collect_note", rec.get("error", "")),
-                    "raw_json_file": rec.get("raw_json_file", ""),
-                }
-            except Exception as exc:
-                st = "failed"
-                summary = {"device_id": dev["id"], "device_name": dev.get("name", ""), "ip": dev.get("ip", ""), "status": "failed", "note": redact_secrets(str(exc), secrets), "raw_json_file": ""}
-            manifest_devices.append(summary)
-            with _LOCK:
-                job["devices"].append(summary)
-                job["completed"] += 1
-                if st == "success":
-                    job["succeeded"] += 1
-                else:
-                    job["failed"] += 1
-
-        write_json_atomic(run_dir / "manifest.json", {
-            "job_id": job_id,
-            "customer_name": safe_customer,
-            "date_str": date_str,
-            "time_str": time_str,
-            "source": "oob_diag_collect",
-            "started_at": job["started_at"],
-            "finished_at": now_iso(),
-            "total": len(targets),
-            "succeeded": job["succeeded"],
-            "partial": 0,
-            "failed": job["failed"],
-            "skipped": 0,
-            "devices": manifest_devices,
-        })
-        rep = None
-        if auto_analyze and job["succeeded"] > 0:
-            try:
-                from app.services.analyzer import analyze_and_generate_report
-                rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name)
-            except Exception as exc:
+        try:
+            manifest_devices = []
+            for dev in targets:
+                secrets = _device_secrets(dev) if settings.redact_secrets_in_logs else []
+                try:
+                    rec = _collect_single_oob(dev, dumps_dir, run_dir, custom_action_uri, custom_body, timeout, include_plaintext_fallback, settings.redact_secrets_in_logs)
+                    st = rec.get("status", "failed")
+                    summary = {
+                        "device_id": dev["id"],
+                        "device_name": dev.get("name", ""),
+                        "ip": dev.get("ip", ""),
+                        "status": st,
+                        "note": rec.get("collect_note", rec.get("error", "")),
+                        "raw_json_file": rec.get("raw_json_file", ""),
+                    }
+                except Exception as exc:
+                    _LOG.exception("OOB diag collect failed for %s", dev.get("id"))
+                    st = "failed"
+                    summary = {"device_id": dev["id"], "device_name": dev.get("name", ""), "ip": dev.get("ip", ""), "status": "failed", "note": redact_secrets(str(exc), secrets), "raw_json_file": ""}
+                manifest_devices.append(summary)
                 with _LOCK:
-                    job["error"] = f"诊断抓取完成，但报告生成失败：{exc}"
-        with _LOCK:
-            job["report_result"] = rep
-            job["finished_at"] = now_iso()
-            job["status"] = "completed"
+                    job["devices"].append(summary)
+                    job["completed"] += 1
+                    if st == "success":
+                        job["succeeded"] += 1
+                    else:
+                        job["failed"] += 1
+
+            write_json_atomic(run_dir / "manifest.json", {
+                "job_id": job_id,
+                "customer_name": safe_customer,
+                "date_str": date_str,
+                "time_str": time_str,
+                "source": "oob_diag_collect",
+                "started_at": job["started_at"],
+                "finished_at": now_iso(),
+                "total": len(targets),
+                "succeeded": job["succeeded"],
+                "partial": 0,
+                "failed": job["failed"],
+                "skipped": 0,
+                "devices": manifest_devices,
+            })
+            rep = None
+            if auto_analyze and job["succeeded"] > 0:
+                try:
+                    from app.services.analyzer import analyze_and_generate_report
+                    rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name)
+                except Exception as exc:
+                    _LOG.exception("Auto analysis failed for OOB job %s", job_id)
+                    with _LOCK:
+                        job["error"] = f"诊断抓取完成，但报告生成失败：{exc}"
+            with _LOCK:
+                job["report_result"] = rep
+                job["status"] = "completed"
+        except Exception as exc:
+            _LOG.exception("OOB diag job %s crashed", job_id)
+            with _LOCK:
+                job["status"] = "failed"
+                job["error"] = f"带外诊断采集异常终止：{exc}"
+        finally:
+            with _LOCK:
+                if job.get("status") == "running":
+                    job["status"] = "failed"
+                job["finished_at"] = now_iso()
 
     threading.Thread(target=_run, daemon=True).start()
-    return dict(job)
+    return copy.deepcopy(job)
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +469,7 @@ def _collect_single_switch(
     secrets = _device_secrets(device) if redact_logs else []
     vendor = str(device.get("vendor") or "H3C")
     ip = target_mgmt_ip(device, "ssh")
-    safe_dev = f"{_safe_filename(device.get('name', 'sw'))}_{_safe_filename(ip or device['id'])}"
+    safe_dev = f"{_safe_filename(device.get('name', 'sw'))}_{_safe_filename(ip or 'noip')}_{_safe_filename(str(device['id']))}"
     notes: list[str] = []
     downloaded_file: Path | None = None
     captured_text = ""
@@ -580,62 +613,75 @@ def start_switch_collect_job(
         "error": "",
     }
     with _LOCK:
+        _prune_jobs_unsafe()
         _DIAG_JOBS[job_id] = job
 
     def _run() -> None:
-        manifest_devices = []
-        for dev in targets:
-            secrets = _device_secrets(dev) if settings.redact_secrets_in_logs else []
-            try:
-                rec = _collect_single_switch(dev, dumps_dir, run_dir, include_logfiles, timeout, settings.redact_secrets_in_logs)
-                st = rec.get("status", "failed")
-                summary = {
-                    "device_id": dev["id"],
-                    "device_name": dev.get("name", ""),
-                    "ip": dev.get("ip", ""),
-                    "status": st,
-                    "note": rec.get("collect_note", ""),
-                    "raw_json_file": rec.get("raw_json_file", ""),
-                }
-            except Exception as exc:
-                st = "failed"
-                summary = {"device_id": dev["id"], "device_name": dev.get("name", ""), "ip": dev.get("ip", ""), "status": "failed", "note": redact_secrets(str(exc), secrets), "raw_json_file": ""}
-            manifest_devices.append(summary)
-            with _LOCK:
-                job["devices"].append(summary)
-                job["completed"] += 1
-                if st == "success":
-                    job["succeeded"] += 1
-                else:
-                    job["failed"] += 1
-
-        write_json_atomic(run_dir / "manifest.json", {
-            "job_id": job_id,
-            "customer_name": safe_customer,
-            "date_str": date_str,
-            "time_str": time_str,
-            "source": "switch_support_collect",
-            "started_at": job["started_at"],
-            "finished_at": now_iso(),
-            "total": len(targets),
-            "succeeded": job["succeeded"],
-            "partial": 0,
-            "failed": job["failed"],
-            "skipped": 0,
-            "devices": manifest_devices,
-        })
-        rep = None
-        if auto_analyze and job["succeeded"] > 0:
-            try:
-                from app.services.analyzer import analyze_and_generate_report
-                rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name)
-            except Exception as exc:
+        try:
+            manifest_devices = []
+            for dev in targets:
+                secrets = _device_secrets(dev) if settings.redact_secrets_in_logs else []
+                try:
+                    rec = _collect_single_switch(dev, dumps_dir, run_dir, include_logfiles, timeout, settings.redact_secrets_in_logs)
+                    st = rec.get("status", "failed")
+                    summary = {
+                        "device_id": dev["id"],
+                        "device_name": dev.get("name", ""),
+                        "ip": dev.get("ip", ""),
+                        "status": st,
+                        "note": rec.get("collect_note", ""),
+                        "raw_json_file": rec.get("raw_json_file", ""),
+                    }
+                except Exception as exc:
+                    _LOG.exception("Switch diag collect failed for %s", dev.get("id"))
+                    st = "failed"
+                    summary = {"device_id": dev["id"], "device_name": dev.get("name", ""), "ip": dev.get("ip", ""), "status": "failed", "note": redact_secrets(str(exc), secrets), "raw_json_file": ""}
+                manifest_devices.append(summary)
                 with _LOCK:
-                    job["error"] = f"交换机日志抓取完成，但报告生成失败：{exc}"
-        with _LOCK:
-            job["report_result"] = rep
-            job["finished_at"] = now_iso()
-            job["status"] = "completed"
+                    job["devices"].append(summary)
+                    job["completed"] += 1
+                    if st == "success":
+                        job["succeeded"] += 1
+                    else:
+                        job["failed"] += 1
+
+            write_json_atomic(run_dir / "manifest.json", {
+                "job_id": job_id,
+                "customer_name": safe_customer,
+                "date_str": date_str,
+                "time_str": time_str,
+                "source": "switch_support_collect",
+                "started_at": job["started_at"],
+                "finished_at": now_iso(),
+                "total": len(targets),
+                "succeeded": job["succeeded"],
+                "partial": 0,
+                "failed": job["failed"],
+                "skipped": 0,
+                "devices": manifest_devices,
+            })
+            rep = None
+            if auto_analyze and job["succeeded"] > 0:
+                try:
+                    from app.services.analyzer import analyze_and_generate_report
+                    rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name)
+                except Exception as exc:
+                    _LOG.exception("Auto analysis failed for switch job %s", job_id)
+                    with _LOCK:
+                        job["error"] = f"交换机日志抓取完成，但报告生成失败：{exc}"
+            with _LOCK:
+                job["report_result"] = rep
+                job["status"] = "completed"
+        except Exception as exc:
+            _LOG.exception("Switch diag job %s crashed", job_id)
+            with _LOCK:
+                job["status"] = "failed"
+                job["error"] = f"交换机日志采集异常终止：{exc}"
+        finally:
+            with _LOCK:
+                if job.get("status") == "running":
+                    job["status"] = "failed"
+                job["finished_at"] = now_iso()
 
     threading.Thread(target=_run, daemon=True).start()
-    return dict(job)
+    return copy.deepcopy(job)

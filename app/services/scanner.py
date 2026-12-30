@@ -6,6 +6,7 @@ import ipaddress
 import re
 import socket
 import ssl
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -111,9 +112,10 @@ def _probe_ipmi_rmcp(ip: str, timeout: float) -> bool:
 
 def _probe_redfish(ip: str, port: int, timeout: float) -> dict[str, Any]:
     info: dict[str, Any] = {"supported": False, "product": "", "vendor_hint": "", "uuid": ""}
+    url_host = f"[{ip}]" if ":" in ip and not ip.startswith("[") else ip
     try:
         with httpx.Client(verify=False, timeout=timeout, follow_redirects=False) as client:
-            resp = client.get(f"https://{ip}:{port}/redfish/v1/")
+            resp = client.get(f"https://{url_host}:{port}/redfish/v1/")
             if resp.status_code == 200:
                 payload = resp.json()
                 if isinstance(payload, dict) and ("RedfishVersion" in payload or "@odata.id" in payload):
@@ -166,12 +168,21 @@ def _guess_device_type(open_ports: list[int], redfish_info: dict[str, Any], ssh_
     return "other"
 
 
-def _resolve_hostname(ip: str) -> str:
-    try:
-        name, _, _ = socket.gethostbyaddr(ip)
-        return name
-    except OSError:
-        return ""
+def _resolve_hostname(ip: str, timeout: float = 1.0) -> str:
+    """Reverse DNS lookup with strict timeout so slow PTR records never stall scans (L15)."""
+    holder: dict[str, str] = {}
+
+    def _lookup() -> None:
+        try:
+            name, _, _ = socket.gethostbyaddr(ip)
+            holder["name"] = name
+        except OSError:
+            pass
+
+    t = threading.Thread(target=_lookup, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+    return holder.get("name", "")
 
 
 def scan_single_host(

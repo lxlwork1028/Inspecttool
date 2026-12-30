@@ -1,28 +1,32 @@
-"""Device management, subnet scanning, Excel/JSON import-export, and asset collection API."""
+"""Device management, connectivity check, subnet scanning, Excel/JSON import-export, and asset API."""
 
 from __future__ import annotations
 
 import json
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 
+from app.logging_setup import safe_error_detail
 from app.models import (
     AssetCollectRequest,
     DeviceBatchAdd,
     DeviceBatchDelete,
+    DeviceCheckBatchRequest,
+    DeviceCheckOneRequest,
     DeviceCreate,
     DeviceUpdate,
     ScanRequest,
 )
-from app.services import asset_collector, excel_service, scanner, storage
+from app.services import asset_collector, auth, connectivity, excel_service, scanner, storage
 
 router = APIRouter(tags=["devices"])
 
 
 def _public_device(dev: dict) -> dict:
     copy = dict(dev)
-    for field in ("redfish_password", "ipmi_password", "ssh_password", "ssh_enable_password"):
+    for field in ("api_password", "redfish_password", "ipmi_password", "ssh_password", "ssh_enable_password"):
         copy[f"has_{field}"] = bool(copy.get(field))
         copy[field] = ""
     return copy
@@ -34,9 +38,10 @@ def _content_disposition(filename: str) -> dict[str, str]:
 
 
 @router.post("/api/scan")
-def scan_subnet(payload: ScanRequest):
+def scan_subnet(payload: ScanRequest, request: Request):
+    auth.require_perm(request, "can_manage_devices")
     try:
-        result = scanner.scan_network(
+        return scanner.scan_network(
             target=payload.target,
             tcp_ports=payload.tcp_ports,
             probe_ipmi=payload.probe_ipmi,
@@ -45,15 +50,15 @@ def scan_subnet(payload: ScanRequest):
             timeout=payload.timeout,
             concurrency=payload.concurrency,
         )
-        return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"扫描失败：{exc}")
+        raise HTTPException(status_code=500, detail=safe_error_detail("网段扫描失败", exc))
 
 
 @router.get("/api/customers/{customer_name}/devices")
-def get_devices(customer_name: str):
+def get_devices(customer_name: str, request: Request):
+    auth.require_customer_access(request, customer_name)
     try:
         devices = storage.list_devices(customer_name)
         return {
@@ -68,7 +73,9 @@ def get_devices(customer_name: str):
 
 
 @router.post("/api/customers/{customer_name}/devices")
-def add_device(customer_name: str, payload: DeviceCreate):
+def add_device(customer_name: str, payload: DeviceCreate, request: Request):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_manage_devices")
     try:
         dev = storage.add_device(customer_name, payload.model_dump())
         return {"device": _public_device(dev)}
@@ -79,14 +86,15 @@ def add_device(customer_name: str, payload: DeviceCreate):
 
 
 @router.post("/api/customers/{customer_name}/devices/batch")
-def batch_add_devices(customer_name: str, payload: DeviceBatchAdd, update_existing: bool = Query(True)):
+def batch_add_devices(customer_name: str, payload: DeviceBatchAdd, request: Request, update_existing: bool = Query(True)):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_manage_devices")
     try:
-        res = storage.batch_add_or_upsert_devices(
+        return storage.batch_add_or_upsert_devices(
             customer_name,
             [d.model_dump() for d in payload.devices],
             update_existing=update_existing,
         )
-        return res
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -94,11 +102,12 @@ def batch_add_devices(customer_name: str, payload: DeviceBatchAdd, update_existi
 
 
 @router.put("/api/customers/{customer_name}/devices/{device_id}")
-def update_device(customer_name: str, device_id: str, payload: DeviceUpdate):
+def update_device(customer_name: str, device_id: str, payload: DeviceUpdate, request: Request):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_manage_devices")
     try:
         updates = payload.model_dump(exclude_unset=True)
-        # Preserve existing passwords if frontend left masked field empty
-        for field in ("redfish_password", "ipmi_password", "ssh_password", "ssh_enable_password"):
+        for field in ("api_password", "redfish_password", "ipmi_password", "ssh_password", "ssh_enable_password"):
             if field in updates and (updates[field] is None or updates[field] == ""):
                 updates.pop(field, None)
         dev = storage.update_device(customer_name, device_id, updates)
@@ -110,7 +119,9 @@ def update_device(customer_name: str, device_id: str, payload: DeviceUpdate):
 
 
 @router.post("/api/customers/{customer_name}/devices/batch-delete")
-def batch_delete_devices(customer_name: str, payload: DeviceBatchDelete):
+def batch_delete_devices(customer_name: str, payload: DeviceBatchDelete, request: Request):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_delete")
     try:
         removed = storage.delete_devices(customer_name, payload.device_ids)
         return {"removed": removed}
@@ -121,7 +132,9 @@ def batch_delete_devices(customer_name: str, payload: DeviceBatchDelete):
 
 
 @router.delete("/api/customers/{customer_name}/devices/{device_id}")
-def delete_device(customer_name: str, device_id: str):
+def delete_device(customer_name: str, device_id: str, request: Request):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_delete")
     try:
         removed = storage.delete_devices(customer_name, [device_id])
         if removed == 0:
@@ -131,38 +144,111 @@ def delete_device(customer_name: str, device_id: str):
         raise HTTPException(status_code=404, detail=str(exc))
 
 
-@router.post("/api/customers/{customer_name}/devices/import-excel")
-async def import_devices_excel(
-    customer_name: str,
-    file: UploadFile = File(...),
-    update_existing: bool = Query(True),
-):
-    if not (file.filename or "").lower().endswith(".xlsx"):
-        raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 Excel 文件")
+@router.post("/api/customers/{customer_name}/devices/check-one")
+def check_one_device(customer_name: str, payload: DeviceCheckOneRequest, request: Request):
+    user = auth.require_customer_access(request, customer_name)
+    if user.get("role") != "admin" and not (user.get("can_manage_devices") or user.get("can_inspect")):
+        raise HTTPException(status_code=403, detail="当前账号无权执行通讯验证")
     try:
-        content = await file.read()
-        parsed, warnings = excel_service.parse_devices_excel_with_report(content)
-        if not parsed:
-            detail = "Excel 中没有可导入的设备（每行至少需要填写「设备名称*」或「BMC/带外IP」）"
-            if warnings:
-                detail += "：" + "；".join(warnings)
-            raise ValueError(detail)
-        res = storage.batch_add_or_upsert_devices(customer_name, parsed, update_existing=update_existing)
-        return {"parsed_count": len(parsed), "warnings": warnings, **res}
+        dev = payload.model_dump()
+        existing_id = dev.pop("device_id", None)
+        timeout = int(dev.pop("timeout", 12))
+        if existing_id:
+            all_devs = storage.list_devices(customer_name)
+            orig = next((d for d in all_devs if d["id"] == existing_id), None)
+            if orig:
+                dev["id"] = existing_id
+                # Preserve existing passwords if frontend left masked field blank
+                for field in ("api_password", "redfish_password", "ipmi_password", "ssh_password", "ssh_enable_password"):
+                    if not dev.get(field) and orig.get(field):
+                        dev[field] = orig[field]
+        res = connectivity.check_device_connectivity(dev, timeout=timeout)
+        if existing_id:
+            updated = storage.update_device_check_state(customer_name, existing_id, res)
+            return {"result": res, "device": _public_device(updated) if updated else None}
+        return {"result": res}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"导入解析失败：{exc}")
+        raise HTTPException(status_code=500, detail=safe_error_detail("验证通讯失败", exc))
+
+
+@router.post("/api/customers/{customer_name}/devices/check")
+def check_devices_batch(customer_name: str, payload: DeviceCheckBatchRequest, request: Request):
+    user = auth.require_customer_access(request, customer_name)
+    if user.get("role") != "admin" and not (user.get("can_manage_devices") or user.get("can_inspect")):
+        raise HTTPException(status_code=403, detail="当前账号无权执行批量通讯验证")
+    try:
+        job = connectivity.start_check_job(
+            customer_name=customer_name,
+            device_ids=payload.device_ids,
+            timeout=payload.timeout,
+            concurrency=payload.concurrency,
+        )
+        return {"job": job}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/api/devices/check-jobs/{job_id}")
+def get_check_job(job_id: str, request: Request):
+    user = auth.require_user(request)
+    job = connectivity.get_check_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="通讯验证任务不存在")
+    if not auth.can_access_customer(user, job.get("customer_name", "")):
+        raise HTTPException(status_code=403, detail="无权查看该客户任务")
+    return {"job": job}
+
+
+@router.post("/api/customers/{customer_name}/devices/import-excel")
+async def import_devices_excel(
+    customer_name: str,
+    request: Request,
+    file: UploadFile = File(...),
+    update_existing: bool = Query(True),
+):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_manage_devices")
+    if not (file.filename or "").lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="请上传 .xlsx 格式的 Excel 文件")
+    try:
+        content = await file.read(excel_service.MAX_EXCEL_BYTES + 1)
+        if len(content) > excel_service.MAX_EXCEL_BYTES:
+            raise HTTPException(status_code=413, detail="Excel 文件超过 15 MB 大小上限")
+        # Run CPU/IO heavy Excel parsing off the event loop (L4)
+        parsed, warnings = await run_in_threadpool(excel_service.parse_devices_excel_with_report, content)
+        if not parsed:
+            detail = "Excel 中没有可导入的设备（每行至少需要填写「设备名称*」或「BMC/带外IP」）"
+            if warnings:
+                detail += "：" + "；".join(warnings)
+            raise ValueError(detail)
+        res = await run_in_threadpool(storage.batch_add_or_upsert_devices, customer_name, parsed, update_existing)
+        return {"parsed_count": len(parsed), "warnings": warnings, **res}
+    except HTTPException:
+        raise
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=safe_error_detail("导入 Excel 解析失败", exc))
 
 
 @router.get("/api/customers/{customer_name}/devices/export")
 def export_devices(
     customer_name: str,
+    request: Request,
     fmt: str = Query("excel", pattern="^(excel|json)$"),
     include_passwords: bool = Query(False),
 ):
+    user = auth.require_customer_access(request, customer_name)
+    if include_passwords and user.get("role") != "admin" and not user.get("can_manage_devices"):
+        raise HTTPException(status_code=403, detail="仅设备管理员或系统管理员可导出明文密码")
     try:
         devices = storage.list_devices(customer_name)
     except FileNotFoundError as exc:
@@ -198,7 +284,9 @@ def export_devices(
 
 
 @router.post("/api/customers/{customer_name}/assets/collect")
-def start_asset_collect(customer_name: str, payload: AssetCollectRequest):
+def start_asset_collect(customer_name: str, payload: AssetCollectRequest, request: Request):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_inspect")
     try:
         job = asset_collector.start_asset_collect_job(
             customer_name=customer_name,
@@ -215,18 +303,23 @@ def start_asset_collect(customer_name: str, payload: AssetCollectRequest):
 
 
 @router.get("/api/assets/jobs/{job_id}")
-def get_asset_job(job_id: str):
+def get_asset_job(job_id: str, request: Request):
+    user = auth.require_user(request)
     job = asset_collector.get_asset_collect_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="采集任务不存在")
+    if not auth.can_access_customer(user, job.get("customer_name", "")):
+        raise HTTPException(status_code=403, detail="无权查看该客户任务")
     return {"job": job}
 
 
 @router.get("/api/customers/{customer_name}/assets/export")
 def export_assets(
     customer_name: str,
+    request: Request,
     fmt: str = Query("excel", pattern="^(excel|json)$"),
 ):
+    auth.require_customer_access(request, customer_name)
     try:
         devices = storage.list_devices(customer_name)
     except FileNotFoundError as exc:

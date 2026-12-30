@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
+from app.logging_setup import get_logger
 from app.models import default_protocols_for_type
 from app.services.protocols.base import redact_secrets
 from app.services.protocols.ipmi_client import open_ipmi
 from app.services.protocols.redfish_client import open_redfish
 from app.services.protocols.ssh_client import open_ssh
+from app.services.protocols.storage_api_client import open_storage_api
 from app.services.storage import (
     list_devices,
     load_settings,
@@ -19,12 +22,26 @@ from app.services.storage import (
     now_iso,
 )
 
+_LOG = get_logger("asset_collector")
 _JOBS_LOCK = threading.RLock()
 _ASSET_JOBS: dict[str, dict[str, Any]] = {}
+_MAX_JOBS = 100
+
+
+def _prune_jobs_unsafe() -> None:
+    if len(_ASSET_JOBS) <= _MAX_JOBS:
+        return
+    finished = sorted(
+        ((k, v) for k, v in _ASSET_JOBS.items() if v.get("status") != "running"),
+        key=lambda kv: kv[1].get("finished_at") or kv[1].get("started_at") or "",
+    )
+    for k, _ in finished[: len(_ASSET_JOBS) - _MAX_JOBS]:
+        _ASSET_JOBS.pop(k, None)
 
 
 def _device_secrets(device: dict[str, Any]) -> list[str]:
     return [
+        str(device.get("api_password") or ""),
         str(device.get("redfish_password") or ""),
         str(device.get("ipmi_password") or ""),
         str(device.get("ssh_password") or ""),
@@ -55,7 +72,13 @@ def collect_device_asset(
 
     for proto in order:
         try:
-            if proto == "redfish":
+            if proto == "api":
+                if not (device.get("api_user") or device.get("redfish_user") or device.get("ssh_user")):
+                    errors.append("api: 未配置用户名")
+                    continue
+                with open_storage_api(device, timeout=timeout) as sapi:
+                    info = sapi.collect_asset()
+            elif proto == "redfish":
                 if not (device.get("redfish_user") or device.get("bmc_ip") or device.get("ip")):
                     continue
                 if not device.get("redfish_user"):
@@ -108,8 +131,11 @@ def start_asset_collect_job(
     concurrency: int = 5,
 ) -> dict[str, Any]:
     devices = list_devices(customer_name)
+    missing_device_ids: list[str] = []
     if device_ids:
         id_set = set(device_ids)
+        found_ids = {d["id"] for d in devices}
+        missing_device_ids = [did for did in device_ids if did not in found_ids]
         targets = [d for d in devices if d["id"] in id_set]
     else:
         targets = [d for d in devices if d.get("enabled", True)]
@@ -127,62 +153,76 @@ def start_asset_collect_job(
         "completed": 0,
         "succeeded": 0,
         "failed": 0,
+        "missing_device_ids": missing_device_ids,
         "started_at": now_iso(),
         "finished_at": "",
         "results": [],
+        "error": "",
     }
     with _JOBS_LOCK:
+        _prune_jobs_unsafe()
         _ASSET_JOBS[job_id] = job
 
     def _run() -> None:
-        workers = max(1, min(concurrency, len(targets), 20))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {
-                pool.submit(collect_device_asset, dev, protocols, timeout): dev
-                for dev in targets
-            }
-            for fut in as_completed(futs):
-                dev = futs[fut]
-                try:
-                    info = fut.result()
-                    merge_device_asset(customer_name, dev["id"], info)
-                    entry = {
-                        "device_id": dev["id"],
-                        "name": dev["name"],
-                        "ip": dev["ip"],
-                        "ok": True,
-                        "serial_number": info.get("serial_number", ""),
-                        "model": info.get("model", ""),
-                        "source_protocol": info.get("source_protocol", ""),
-                        "error": "",
-                    }
+        try:
+            workers = max(1, min(concurrency, len(targets), 20))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(collect_device_asset, dev, protocols, timeout): dev
+                    for dev in targets
+                }
+                for fut in as_completed(futs):
+                    dev = futs[fut]
+                    try:
+                        info = fut.result()
+                        merge_device_asset(customer_name, dev["id"], info)
+                        entry = {
+                            "device_id": dev["id"],
+                            "name": dev["name"],
+                            "ip": dev["ip"],
+                            "ok": True,
+                            "serial_number": info.get("serial_number", ""),
+                            "model": info.get("model", ""),
+                            "source_protocol": info.get("source_protocol", ""),
+                            "error": "",
+                        }
+                        with _JOBS_LOCK:
+                            job["succeeded"] += 1
+                    except Exception as exc:
+                        _LOG.warning("Asset collect failed for %s: %s", dev.get("id"), exc)
+                        entry = {
+                            "device_id": dev["id"],
+                            "name": dev["name"],
+                            "ip": dev["ip"],
+                            "ok": False,
+                            "serial_number": "",
+                            "model": "",
+                            "source_protocol": "",
+                            "error": str(exc),
+                        }
+                        with _JOBS_LOCK:
+                            job["failed"] += 1
                     with _JOBS_LOCK:
-                        job["succeeded"] += 1
-                except Exception as exc:
-                    entry = {
-                        "device_id": dev["id"],
-                        "name": dev["name"],
-                        "ip": dev["ip"],
-                        "ok": False,
-                        "serial_number": "",
-                        "model": "",
-                        "source_protocol": "",
-                        "error": str(exc),
-                    }
-                    with _JOBS_LOCK:
-                        job["failed"] += 1
-                with _JOBS_LOCK:
-                    job["results"].append(entry)
-                    job["completed"] += 1
-        with _JOBS_LOCK:
-            job["status"] = "completed"
-            job["finished_at"] = now_iso()
+                        job["results"].append(entry)
+                        job["completed"] += 1
+            with _JOBS_LOCK:
+                job["status"] = "completed"
+        except Exception as exc:
+            _LOG.exception("Asset collect job %s crashed", job_id)
+            with _JOBS_LOCK:
+                job["status"] = "failed"
+                job["error"] = f"资产采集任务异常终止：{exc}"
+        finally:
+            with _JOBS_LOCK:
+                if job.get("status") == "running":
+                    job["status"] = "failed"
+                job["finished_at"] = now_iso()
 
     threading.Thread(target=_run, daemon=True).start()
-    return dict(job)
+    return copy.deepcopy(job)
 
 
 def get_asset_collect_job(job_id: str) -> dict[str, Any] | None:
     with _JOBS_LOCK:
         job = _ASSET_JOBS.get(job_id)
-        return dict(job) if job else None
+        return copy.deepcopy(job) if job else None

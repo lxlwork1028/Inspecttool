@@ -1,21 +1,47 @@
-"""Paramiko SSH client supporting both exec (Linux/BMC) and interactive shell (switches/storage)."""
+"""Paramiko SSH client with concurrent stream draining, output caps, and safe close-on-error."""
 
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any
 
 import paramiko
 
+from app.logging_setup import get_logger
 from app.services.protocols.base import CommandResult, redact_secrets, target_mgmt_ip
 
+_LOG = get_logger("ssh")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _PROMPT_RE = re.compile(r"(<[^>]{1,64}>|\[[^\]]{1,64}\]|[A-Za-z0-9_.@-]+[>#$])\s*$")
+_MAX_OUTPUT_BYTES = 2 * 1024 * 1024  # 2 MiB cap per command (L10)
 
 
 def _clean_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _drain_stream(stream: Any, bucket: list[bytes], limit: int = _MAX_OUTPUT_BYTES) -> None:
+    total = 0
+    truncated = False
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            if total < limit:
+                take = chunk[: limit - total]
+                bucket.append(take)
+                total += len(take)
+                if len(chunk) > len(take):
+                    truncated = True
+            else:
+                truncated = True
+    except Exception:
+        pass
+    if truncated:
+        bucket.append("\n... [输出超出 2MB 上限已截断] ...".encode("utf-8"))
 
 
 class SSHClient:
@@ -35,11 +61,12 @@ class SSHClient:
         self.username = username
         self.password = password
         self.enable_password = enable_password
-        self.timeout = timeout
+        self.timeout = max(1, int(timeout))
         self.interactive = interactive
         self.init_commands = init_commands or []
         self._client: paramiko.SSHClient | None = None
         self._shell: paramiko.Channel | None = None
+        self._last_chunk: str = ""
 
     def __enter__(self) -> "SSHClient":
         self.connect()
@@ -51,42 +78,51 @@ class SSHClient:
     def connect(self) -> None:
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        client.connect(
-            hostname=self.host,
-            port=self.port,
-            username=self.username,
-            password=self.password,
-            timeout=self.timeout,
-            banner_timeout=self.timeout,
-            auth_timeout=self.timeout,
-            allow_agent=False,
-            look_for_keys=False,
-        )
-        self._client = client
-        if self.interactive:
-            self._shell = client.invoke_shell(term="vt100", width=220, height=60)
-            self._shell.settimeout(1.0)
-            self._read_until_idle(wait_max=3.0, idle_sec=0.5)
-            if self.enable_password:
-                self._shell_exec("enable", timeout=5)
-                if "password" in self._last_chunk.lower():
-                    self._shell_exec(self.enable_password, timeout=5)
-            for init_cmd in self.init_commands:
-                if init_cmd.strip():
-                    self._shell_exec(init_cmd.strip(), timeout=6)
+        try:
+            client.connect(
+                hostname=self.host,
+                port=self.port,
+                username=self.username,
+                password=self.password,
+                timeout=self.timeout,
+                banner_timeout=self.timeout,
+                auth_timeout=self.timeout,
+                allow_agent=False,
+                look_for_keys=False,
+            )
+            self._client = client
+            if self.interactive:
+                self._shell = client.invoke_shell(term="vt100", width=220, height=60)
+                self._shell.settimeout(1.0)
+                self._read_until_idle(wait_max=3.0, idle_sec=0.5)
+                if self.enable_password:
+                    self._shell_exec("enable", timeout=5)
+                    if "password" in self._last_chunk.lower():
+                        self._shell_exec(self.enable_password, timeout=5)
+                for init_cmd in self.init_commands:
+                    if init_cmd.strip():
+                        self._shell_exec(init_cmd.strip(), timeout=6)
+        except Exception:
+            # Ensure socket/client closes on auth or invoke_shell failure (L11)
+            try:
+                client.close()
+            except Exception:
+                pass
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._shell is not None:
             try:
                 self._shell.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("SSH shell close error on %s: %s", self.host, exc)
             self._shell = None
         if self._client is not None:
             try:
                 self._client.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("SSH client close error on %s: %s", self.host, exc)
             self._client = None
 
     def _read_until_idle(self, wait_max: float = 20.0, idle_sec: float = 0.8) -> str:
@@ -94,13 +130,20 @@ class SSHClient:
         deadline = time.monotonic() + wait_max
         last_data_at = time.monotonic()
         chunks: list[str] = []
+        total_bytes = 0
+        truncated = False
         while time.monotonic() < deadline:
             if self._shell.recv_ready():
-                data = self._shell.recv(65535).decode("utf-8", errors="replace")
-                if data:
-                    chunks.append(data)
+                raw_bytes = self._shell.recv(65535)
+                if raw_bytes:
+                    data = raw_bytes.decode("utf-8", errors="replace")
+                    if total_bytes < _MAX_OUTPUT_BYTES:
+                        chunks.append(data)
+                        total_bytes += len(raw_bytes)
+                    else:
+                        truncated = True
+                        break
                     last_data_at = time.monotonic()
-                    # Auto-handle pagination prompts if paging couldn't be disabled
                     tail = data[-80:].lower()
                     if "--more--" in tail or "---- more ----" in tail or "<more>" in tail:
                         self._shell.send(" ")
@@ -113,18 +156,18 @@ class SSHClient:
                         break
                 time.sleep(0.1)
         result = _clean_ansi("".join(chunks))
+        if truncated:
+            result += "\n... [交互输出超出 2MB 上限已截断] ..."
         self._last_chunk = result
         return result
 
     def _shell_exec(self, command: str, timeout: int = 25) -> str:
         assert self._shell is not None
-        # Drain stale output
         while self._shell.recv_ready():
             self._shell.recv(65535)
         self._shell.send(command + "\n")
         raw = self._read_until_idle(wait_max=float(timeout), idle_sec=0.8)
         lines = raw.splitlines()
-        # Strip echoed command line and trailing prompt line
         if lines and command.strip() in lines[0]:
             lines = lines[1:]
         if lines and _PROMPT_RE.search(lines[-1].strip()):
@@ -139,9 +182,28 @@ class SSHClient:
                 out = self._shell_exec(command, timeout=timeout)
                 return True, out, ""
             _, stdout, stderr = self._client.exec_command(command, timeout=timeout)
-            out = stdout.read().decode("utf-8", errors="replace").strip()
-            err = stderr.read().decode("utf-8", errors="replace").strip()
-            exit_status = stdout.channel.recv_exit_status()
+            chan = stdout.channel
+            chan.settimeout(float(timeout))
+            out_buf: list[bytes] = []
+            err_buf: list[bytes] = []
+            # Drain stdout and stderr concurrently to avoid full-buffer deadlocks (L10)
+            t_out = threading.Thread(target=_drain_stream, args=(stdout, out_buf), daemon=True)
+            t_err = threading.Thread(target=_drain_stream, args=(stderr, err_buf), daemon=True)
+            t_out.start()
+            t_err.start()
+            deadline = time.monotonic() + float(timeout)
+            for t in (t_out, t_err):
+                rem = max(0.1, deadline - time.monotonic())
+                t.join(timeout=rem)
+            if t_out.is_alive() or t_err.is_alive():
+                try:
+                    chan.close()
+                except Exception:
+                    pass
+                return False, b"".join(out_buf).decode("utf-8", errors="replace").strip(), f"SSH 命令执行超时 ({timeout}s)"
+            out = b"".join(out_buf).decode("utf-8", errors="replace").strip()
+            err = b"".join(err_buf).decode("utf-8", errors="replace").strip()
+            exit_status = chan.recv_exit_status()
             if exit_status == 0 or (out and not err):
                 return True, out, err
             return False, out, err or f"SSH 命令退出码 {exit_status}"

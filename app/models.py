@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 DeviceType = Literal["server", "storage", "switch", "virtualization", "other"]
-ProtocolType = Literal["redfish", "ipmi", "ssh"]
+ProtocolType = Literal["api", "redfish", "ipmi", "ssh"]
 HealthStatus = Literal["healthy", "warning", "critical", "unknown"]
+StorageFamilyType = Literal["auto", "dell_unity", "dell_powerstore", "dell_sc", "hds_vsp", "generic"]
 
 DEFAULT_PROTOCOL_PRIORITY: dict[str, list[ProtocolType]] = {
     "server": ["redfish", "ipmi", "ssh"],
-    "storage": ["ssh", "redfish", "ipmi"],
+    "storage": ["api", "ssh", "redfish"],
     "switch": ["ssh"],
     "virtualization": ["ssh", "redfish"],
     "other": ["ssh", "redfish", "ipmi"],
@@ -56,16 +57,16 @@ HEALTH_LABELS: dict[str, str] = {
 
 class CustomerCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
-    description: str = ""
-    contact: str = ""
-    location: str = ""
+    description: str = Field("", max_length=400)
+    contact: str = Field("", max_length=120)
+    location: str = Field("", max_length=200)
 
 
 class CustomerUpdate(BaseModel):
-    new_name: str | None = None
-    description: str | None = None
-    contact: str | None = None
-    location: str | None = None
+    new_name: str | None = Field(None, max_length=80)
+    description: str | None = Field(None, max_length=400)
+    contact: str | None = Field(None, max_length=120)
+    location: str | None = Field(None, max_length=200)
 
 
 class DeviceAssetInfo(BaseModel):
@@ -102,6 +103,10 @@ class DeviceBase(BaseModel):
     # Protocols & ports (empty defaults to policy by device_type)
     preferred_protocols: list[ProtocolType] = Field(default_factory=list)
     bmc_ip: str = ""
+    storage_family: StorageFamilyType = "auto"
+    api_port: int = Field(443, ge=1, le=65535)
+    api_user: str = ""
+    api_password: str = ""
     redfish_port: int = Field(443, ge=1, le=65535)
     redfish_user: str = ""
     redfish_password: str = ""
@@ -130,39 +135,75 @@ class DeviceCreate(DeviceBase):
 
 
 class DeviceUpdate(BaseModel):
-    name: str | None = None
-    ip: str | None = None
+    name: str | None = Field(None, max_length=120)
+    ip: str | None = Field(None, max_length=100)
     device_type: DeviceType | None = None
-    vendor: str | None = None
-    model: str | None = None
-    serial_number: str | None = None
-    role: str | None = None
-    location: str | None = None
+    vendor: str | None = Field(None, max_length=80)
+    model: str | None = Field(None, max_length=120)
+    serial_number: str | None = Field(None, max_length=120)
+    role: str | None = Field(None, max_length=120)
+    location: str | None = Field(None, max_length=200)
     preferred_protocols: list[ProtocolType] | None = None
-    bmc_ip: str | None = None
-    redfish_port: int | None = None
-    redfish_user: str | None = None
-    redfish_password: str | None = None
-    ipmi_port: int | None = None
-    ipmi_user: str | None = None
-    ipmi_password: str | None = None
-    ssh_port: int | None = None
-    ssh_user: str | None = None
-    ssh_password: str | None = None
-    ssh_enable_password: str | None = None
+    bmc_ip: str | None = Field(None, max_length=100)
+    storage_family: StorageFamilyType | None = None
+    api_port: int | None = Field(None, ge=1, le=65535)
+    api_user: str | None = Field(None, max_length=120)
+    api_password: str | None = Field(None, max_length=256)
+    redfish_port: int | None = Field(None, ge=1, le=65535)
+    redfish_user: str | None = Field(None, max_length=120)
+    redfish_password: str | None = Field(None, max_length=256)
+    ipmi_port: int | None = Field(None, ge=1, le=65535)
+    ipmi_user: str | None = Field(None, max_length=120)
+    ipmi_password: str | None = Field(None, max_length=256)
+    ssh_port: int | None = Field(None, ge=1, le=65535)
+    ssh_user: str | None = Field(None, max_length=120)
+    ssh_password: str | None = Field(None, max_length=256)
+    ssh_enable_password: str | None = Field(None, max_length=256)
     verify_ssl: bool | None = None
-    default_tool_id: str | None = None
-    tags: list[str] | None = None
-    notes: str | None = None
+    default_tool_id: str | None = Field(None, max_length=80)
+    tags: list[str] | None = Field(None, max_length=50)
+    notes: str | None = Field(None, max_length=1000)
     enabled: bool | None = None
 
 
 class DeviceBatchDelete(BaseModel):
-    device_ids: list[str]
+    device_ids: list[str] = Field(..., max_length=2000)
 
 
 class DeviceBatchAdd(BaseModel):
-    devices: list[DeviceCreate]
+    devices: list[DeviceCreate] = Field(..., max_length=2000)
+
+
+class DeviceCheckOneRequest(BaseModel):
+    device_id: str | None = None
+    name: str = Field("", max_length=120)
+    ip: str = Field("", max_length=100)
+    bmc_ip: str = Field("", max_length=100)
+    device_type: DeviceType = "server"
+    vendor: str = "通用"
+    preferred_protocols: list[ProtocolType] = Field(default_factory=list)
+    storage_family: StorageFamilyType = "auto"
+    api_port: int = Field(443, ge=1, le=65535)
+    api_user: str = ""
+    api_password: str = ""
+    redfish_port: int = Field(443, ge=1, le=65535)
+    redfish_user: str = ""
+    redfish_password: str = ""
+    ipmi_port: int = Field(623, ge=1, le=65535)
+    ipmi_user: str = ""
+    ipmi_password: str = ""
+    ssh_port: int = Field(22, ge=1, le=65535)
+    ssh_user: str = ""
+    ssh_password: str = ""
+    ssh_enable_password: str = ""
+    verify_ssl: bool = False
+    timeout: int = Field(12, ge=3, le=60)
+
+
+class DeviceCheckBatchRequest(BaseModel):
+    device_ids: list[str] | None = Field(None, max_length=2000)
+    timeout: int = Field(12, ge=3, le=60)
+    concurrency: int = Field(10, ge=1, le=30)
 
 
 class AssetCollectRequest(BaseModel):
@@ -173,13 +214,21 @@ class AssetCollectRequest(BaseModel):
 
 
 class ScanRequest(BaseModel):
-    target: str = Field(..., min_length=1, description="CIDR 或 IP 范围，如 192.168.1.0/24 或 192.168.1.1-192.168.1.50")
-    tcp_ports: list[int] = Field(default_factory=lambda: [22, 443, 80, 161])
+    target: str = Field(..., min_length=1, max_length=500, description="CIDR 或 IP 范围，如 192.168.1.0/24 或 192.168.1.1-192.168.1.50")
+    tcp_ports: list[int] = Field(default_factory=lambda: [22, 443, 80, 161], max_length=64)
     probe_ipmi: bool = True
     probe_redfish: bool = True
     probe_ssh_banner: bool = True
     timeout: float = Field(1.0, ge=0.2, le=5.0)
     concurrency: int = Field(64, ge=1, le=200)
+
+    @field_validator("tcp_ports")
+    @classmethod
+    def _validate_ports(cls, ports: list[int]) -> list[int]:
+        for p in ports:
+            if not (1 <= p <= 65535):
+                raise ValueError(f"端口必须在 1-65535 之间：{p}")
+        return ports
 
 
 class ToolCommand(BaseModel):
@@ -244,19 +293,31 @@ class LogDeleteRequest(BaseModel):
     )
 
 
+class ReportPolishRequest(BaseModel):
+    customer_name: str
+    path: str = Field(..., min_length=1, description="相对 data/<customer_name>/report/ 的报告文件路径")
+    custom_prompt: str = Field("", max_length=2000)
+
+
 class ReportDeleteRequest(BaseModel):
     customer_name: str
     path: str = Field(..., min_length=1, description="相对 data/<customer_name>/report/ 的报告文件路径")
 
 
+class ReportBatchRef(BaseModel):
+    date_str: str = Field(..., min_length=1, max_length=40)
+    time_str: str = Field(..., min_length=1, max_length=40)
+
+
 class ReportAnalyzeRequest(BaseModel):
     customer_name: str
-    date_str: str
-    time_str: str
+    date_str: str = ""
+    time_str: str = ""
+    batches: list[ReportBatchRef] = Field(default_factory=list, max_length=50)
     use_ai: bool = True
     inspector_name: str = "运维工程师"
-    custom_prompt: str = ""
-    report_title: str = ""
+    custom_prompt: str = Field("", max_length=2000)
+    report_title: str = Field("", max_length=160)
 
 
 class AIConfig(BaseModel):
@@ -279,11 +340,66 @@ class AIConfig(BaseModel):
 class AppSettings(BaseModel):
     ai: AIConfig = Field(default_factory=AIConfig)
     ipmitool_path: str = ""
-    default_inspector_name: str = "运维工程师"
+    listen_host: str = Field("127.0.0.1", max_length=100)
+    listen_port: int = Field(8999, ge=1, le=65535)
+    default_inspector_name: str = Field("运维工程师", max_length=80)
     default_concurrency: int = Field(5, ge=1, le=30)
     default_timeout: int = Field(25, ge=5, le=180)
-    org_name: str = "IT 基础设施运维中心"
+    org_name: str = Field("IT 基础设施运维中心", max_length=120)
     redact_secrets_in_logs: bool = True
+
+
+UserRole = Literal["admin", "operator", "viewer"]
+
+
+class AuthSetupRequest(BaseModel):
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class AuthLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=40)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class AuthChangePasswordRequest(BaseModel):
+    old_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
+class UserCreate(BaseModel):
+    username: str = Field(..., min_length=2, max_length=40)
+    display_name: str = Field("", max_length=80)
+    password: str = Field(..., min_length=6, max_length=128)
+    role: UserRole = "viewer"
+    enabled: bool = True
+    must_change_password: bool = False
+    allowed_customers: list[str] = Field(default_factory=list, max_length=500)
+    can_inspect: bool | None = None
+    can_delete: bool | None = None
+    can_manage_devices: bool | None = None
+    can_manage_reports: bool | None = None
+    can_manage_tools: bool | None = None
+    can_manage_settings: bool | None = None
+    can_manage_users: bool | None = None
+
+
+class UserUpdate(BaseModel):
+    display_name: str | None = Field(None, max_length=80)
+    role: UserRole | None = None
+    enabled: bool | None = None
+    allowed_customers: list[str] | None = Field(None, max_length=500)
+    can_inspect: bool | None = None
+    can_delete: bool | None = None
+    can_manage_devices: bool | None = None
+    can_manage_reports: bool | None = None
+    can_manage_tools: bool | None = None
+    can_manage_settings: bool | None = None
+    can_manage_users: bool | None = None
+
+
+class UserResetPassword(BaseModel):
+    new_password: str = Field(..., min_length=6, max_length=128)
+    must_change_password: bool = False
 
 
 class DiagImportLocalRequest(BaseModel):

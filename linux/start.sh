@@ -5,7 +5,7 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 
 HOST="${INSPECTTOOL_HOST:-0.0.0.0}"
-PORT="${INSPECTTOOL_PORT:-8080}"
+PORT="${INSPECTTOOL_PORT:-8999}"
 BG=0
 PID_FILE="$DIR/.inspecttool.pid"
 LOG_FILE="$DIR/server.log"

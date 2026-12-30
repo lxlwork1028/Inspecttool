@@ -1,4 +1,4 @@
-"""Redfish REST client supporting auto-discovery, Basic/Session auth, and collection expansion."""
+"""Redfish REST client supporting auto-discovery, Basic/Session auth, IPv6, and deadline guards."""
 
 from __future__ import annotations
 
@@ -8,13 +8,26 @@ from typing import Any
 
 import httpx
 
+from app.logging_setup import get_logger
 from app.services.protocols.base import CommandResult, redact_secrets, target_mgmt_ip
 
+_LOG = get_logger("redfish")
 _MAX_WILDCARD_FANOUT = 24
 
 
 class RedfishNotFound(RuntimeError):
     """Resource is not implemented by this BMC/firmware (HTTP 404/405/501)."""
+
+
+class RedfishAuthError(RuntimeError):
+    """Authentication/authorization failed (HTTP 401/403)."""
+
+
+def _format_url_host(host: str) -> str:
+    h = (host or "").strip()
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]"
+    return h
 
 
 def _find_link(obj: dict[str, Any], segment: str) -> str:
@@ -42,14 +55,16 @@ class RedfishClient:
         password: str = "",
         verify_ssl: bool = False,
         timeout: int = 20,
+        deadline: float | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.username = username
         self.password = password
         self.verify_ssl = verify_ssl
-        self.timeout = timeout
-        self.base_url = f"https://{host}:{port}"
+        self.timeout = max(1, int(timeout))
+        self.deadline = deadline
+        self.base_url = f"https://{_format_url_host(host)}:{port}"
         self._client: httpx.Client | None = None
         self._session_uri: str | None = None
         self._auth_header: dict[str, str] = {}
@@ -62,56 +77,88 @@ class RedfishClient:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
+    def _check_deadline(self) -> None:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError(f"Redfish 设备 {self.host} 已超出单设备总超时限制")
+
+    def _effective_timeout(self) -> float:
+        if self.deadline is None:
+            return float(self.timeout)
+        rem = self.deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"Redfish 设备 {self.host} 已超出单设备总超时限制")
+        return max(1.0, min(float(self.timeout), rem))
+
     def connect(self) -> None:
-        self._client = httpx.Client(
+        client = httpx.Client(
             base_url=self.base_url,
             verify=self.verify_ssl,
             timeout=self.timeout,
             follow_redirects=True,
         )
-        # Validate connectivity & auth using Basic first; fall back to SessionService
-        auth = (self.username, self.password) if self.username else None
-        resp = self._client.get("/redfish/v1/Systems", auth=auth)
-        if resp.status_code == 401 and self.username:
-            sess_resp = self._client.post(
-                "/redfish/v1/SessionService/Sessions",
-                json={"UserName": self.username, "Password": self.password},
-            )
-            if sess_resp.status_code in (200, 201):
-                token = sess_resp.headers.get("X-Auth-Token")
-                loc = sess_resp.headers.get("Location")
-                if token:
-                    self._auth_header = {"X-Auth-Token": token}
-                    self._session_uri = loc
+        self._client = client
+        try:
+            auth = (self.username, self.password) if self.username else None
+            # Try /Systems first; if 404 probe /Managers and /Chassis so 404 doesn't mask 401/403 (L18)
+            resp = client.get("/redfish/v1/Systems", auth=auth, timeout=self._effective_timeout())
+            if resp.status_code == 404:
+                for fallback_ep in ("/redfish/v1/Managers", "/redfish/v1/Chassis"):
+                    r2 = client.get(fallback_ep, auth=auth, timeout=self._effective_timeout())
+                    if r2.status_code != 404:
+                        resp = r2
+                        break
+            if resp.status_code == 401 and self.username:
+                sess_resp = client.post(
+                    "/redfish/v1/SessionService/Sessions",
+                    json={"UserName": self.username, "Password": self.password},
+                    timeout=self._effective_timeout(),
+                )
+                if sess_resp.status_code in (200, 201):
+                    token = sess_resp.headers.get("X-Auth-Token")
+                    loc = sess_resp.headers.get("Location")
+                    if token:
+                        self._auth_header = {"X-Auth-Token": token}
+                        self._session_uri = loc
+                    else:
+                        raise RedfishAuthError("Redfish 会话认证成功但未返回 X-Auth-Token")
                 else:
-                    raise RuntimeError("Redfish 会话认证成功但未返回 X-Auth-Token")
+                    raise RedfishAuthError(f"Redfish 认证失败 (HTTP {sess_resp.status_code})")
+            elif resp.status_code in (401, 403):
+                raise RedfishAuthError(f"Redfish 认证失败 (HTTP {resp.status_code})")
+            elif resp.status_code >= 400:
+                raise RuntimeError(f"Redfish 连接失败 (HTTP {resp.status_code})")
             else:
-                raise RuntimeError(f"Redfish 认证失败 (HTTP {sess_resp.status_code})")
-        elif resp.status_code >= 400 and resp.status_code != 404:
-            raise RuntimeError(f"Redfish 连接失败 (HTTP {resp.status_code})")
-        else:
-            if auth:
-                self._client.auth = auth
-        self._discover_ids()
+                if auth:
+                    client.auth = auth
+            self._discover_ids()
+        except Exception:
+            # Always clean up httpx client & any created BMC session on connect failure (L11)
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._client is not None:
             if self._session_uri and self._auth_header:
                 try:
                     self._client.delete(self._session_uri, headers=self._auth_header, timeout=5)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("Redfish session delete failed on %s: %s", self.host, exc)
             try:
                 self._client.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("Redfish client close failed on %s: %s", self.host, exc)
             self._client = None
+            self._session_uri = None
+            self._auth_header = {}
 
     def get_json(self, path: str) -> dict[str, Any]:
         if not self._client:
             raise RuntimeError("Redfish 客户端未连接")
+        self._check_deadline()
         uri = path if path.startswith("/") else f"/{path}"
-        resp = self._client.get(uri, headers=self._auth_header)
+        resp = self._client.get(uri, headers=self._auth_header, timeout=self._effective_timeout())
+        if resp.status_code in (401, 403):
+            raise RedfishAuthError(f"GET {uri} 认证失败 (HTTP {resp.status_code})")
         if resp.status_code in (404, 405, 501):
             raise RedfishNotFound(f"GET {uri} 返回 HTTP {resp.status_code}")
         if resp.status_code >= 400:
@@ -124,25 +171,25 @@ class RedfishClient:
         try:
             return self.get_json(uri), uri
         except RedfishNotFound:
-            # Log service named differently (Log1 / Sel / IEL / Lclog ...): enumerate all log services instead
             if "/LogServices/" in uri and uri.rstrip("/").lower().endswith("/entries") and "*" not in uri:
                 base = uri.split("/LogServices/", 1)[0] + "/LogServices/*/Entries"
                 return self._wildcard_get(base), base
             if depth >= 2 or uri.rstrip("/").count("/") <= 3:
                 raise
             parent, seg = uri.rstrip("/").rsplit("/", 1)
-            parent_obj, parent_uri = self._smart_get(parent, depth + 1)
+            parent_obj, _ = self._smart_get(parent, depth + 1)
             link = _find_link(parent_obj, seg)
             if link and link.rstrip("/") != uri.rstrip("/"):
                 return self.get_json(link), link
             raise
 
     def _wildcard_get(self, uri: str) -> dict[str, Any]:
-        """Expand '*' path segments by enumerating collection Members, e.g. /LogServices/*/Entries."""
+        """Expand '*' path segments by enumerating collection Members with deadline guard (L13)."""
         prefix, rest = uri.split("*", 1)
         col, _ = self._smart_get(prefix.rstrip("/"))
         results: list[Any] = []
         for m in (col.get("Members") or [])[:_MAX_WILDCARD_FANOUT]:
+            self._check_deadline()
             oid = str(m.get("@odata.id") or "") if isinstance(m, dict) else ""
             if not oid:
                 continue
@@ -157,6 +204,8 @@ class RedfishClient:
                     results.append({"@odata.id": real, **data} if isinstance(data, dict) else {"@odata.id": real, "value": data})
             except RedfishNotFound:
                 continue
+            except TimeoutError:
+                raise
             except Exception as exc:
                 results.append({"@odata.id": sub, "_error": str(exc)})
         if not results:
@@ -177,9 +226,11 @@ class RedfishClient:
                     oid = str(members[0].get("@odata.id", ""))
                     if oid:
                         self._ids[key] = oid.rstrip("/").split("/")[-1]
-            except Exception:
+            except TimeoutError:
+                raise
+            except Exception as exc:
+                _LOG.debug("Redfish discovery %s on %s failed: %s", endpoint, self.host, exc)
                 continue
-        # Provide common sensible defaults if discovery didn't resolve
         self._ids.setdefault("system_id", "1")
         self._ids.setdefault("chassis_id", "1")
         self._ids.setdefault("manager_id", "1")
@@ -202,14 +253,16 @@ class RedfishClient:
         if expand_members and isinstance(data.get("Members"), list) and data["Members"]:
             items: list[Any] = []
             for m in data["Members"][:max_members]:
+                self._check_deadline()
                 oid = m.get("@odata.id") if isinstance(m, dict) else None
                 if oid:
                     try:
                         items.append(self.get_json(oid))
+                    except TimeoutError:
+                        raise
                     except Exception as exc:
                         items.append({"@odata.id": oid, "_error": str(exc)})
             return {"@odata.id": uri, "MembersCount": len(data["Members"]), "ExpandedMembers": items}
-        # Trim very long inline Members (e.g. SEL with thousands of entries) to keep logs readable
         if isinstance(data.get("Members"), list) and len(data["Members"]) > max(max_members, 200):
             total = len(data["Members"])
             data = {**data, "Members": data["Members"][: max(max_members, 200)], "Members@InspectTool.Trimmed": total}
@@ -262,18 +315,17 @@ class RedfishClient:
         manager: dict[str, Any] = {}
         try:
             chassis = self.get_json(ch_uri)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Chassis fetch failed on %s: %s", self.host, exc)
         try:
             manager = self.get_json(mgr_uri)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Manager fetch failed on %s: %s", self.host, exc)
 
         proc_summary = system.get("ProcessorSummary", {}) if isinstance(system.get("ProcessorSummary"), dict) else {}
         mem_summary = system.get("MemorySummary", {}) if isinstance(system.get("MemorySummary"), dict) else {}
         status = system.get("Status", {}) if isinstance(system.get("Status"), dict) else {}
 
-        # Count drives via Storage collection
         disk_count = 0
         total_disk_gb = 0.0
         storage_notes: list[str] = []
@@ -297,8 +349,8 @@ class RedfishClient:
                             total_disk_gb += cap_bytes / (1024 ** 3)
                     except Exception:
                         disk_count += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("Storage asset fetch failed on %s: %s", self.host, exc)
 
         if disk_count:
             if total_disk_gb >= 1024:
@@ -308,15 +360,14 @@ class RedfishClient:
             else:
                 storage_notes.append(f"{disk_count} 块硬盘")
 
-        # NICs count
         nic_summary = ""
         try:
             eth_col = self.get_json(f"{sys_uri}/EthernetInterfaces")
             cnt = len(eth_col.get("Members") or [])
             if cnt:
                 nic_summary = f"{cnt} 个网口"
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug("NIC asset fetch failed on %s: %s", self.host, exc)
 
         cpu_count = proc_summary.get("Count")
         cpu_model = proc_summary.get("Model", "")
@@ -324,10 +375,17 @@ class RedfishClient:
         mem_gb = mem_summary.get("TotalSystemMemoryGiB")
         mem_text = f"{mem_gb} GiB" if mem_gb is not None else ""
 
+        mfr = str(system.get("Manufacturer") or chassis.get("Manufacturer") or "").strip()
+        # Match srv_inspect_tool convention: Dell prefers SKU (Service Tag), others prefer SerialNumber
+        if "dell" in mfr.lower():
+            sn = str(system.get("SKU") or system.get("SerialNumber") or chassis.get("SerialNumber") or "").strip()
+        else:
+            sn = str(system.get("SerialNumber") or system.get("SKU") or chassis.get("SerialNumber") or "").strip()
+
         return {
-            "vendor": str(system.get("Manufacturer") or chassis.get("Manufacturer") or "").strip(),
+            "vendor": mfr,
             "model": str(system.get("Model") or chassis.get("Model") or "").strip(),
-            "serial_number": str(system.get("SerialNumber") or chassis.get("SerialNumber") or "").strip(),
+            "serial_number": sn,
             "bios_version": str(system.get("BiosVersion") or "").strip(),
             "bmc_version": str(manager.get("FirmwareVersion") or "").strip(),
             "os_or_firmware": str(system.get("SKU") or "").strip(),
@@ -352,7 +410,7 @@ class RedfishClient:
         }
 
 
-def open_redfish(device: dict[str, Any], timeout: int = 20) -> RedfishClient:
+def open_redfish(device: dict[str, Any], timeout: int = 20, deadline: float | None = None) -> RedfishClient:
     host = target_mgmt_ip(device, "redfish")
     return RedfishClient(
         host=host,
@@ -361,4 +419,5 @@ def open_redfish(device: dict[str, Any], timeout: int = 20) -> RedfishClient:
         password=str(device.get("redfish_password") or ""),
         verify_ssl=bool(device.get("verify_ssl", False)),
         timeout=timeout,
+        deadline=deadline,
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import re
 from pathlib import Path
 from typing import Any
@@ -274,13 +275,29 @@ def parse_devices_excel(content: bytes) -> list[dict[str, Any]]:
     return devices
 
 
+MAX_EXCEL_BYTES = 15 * 1024 * 1024  # 15 MiB (L9)
+MAX_EXCEL_ROWS = 5000  # Row guard (L9)
+
+
+def _is_valid_ip(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
 def parse_devices_excel_with_report(content: bytes) -> tuple[list[dict[str, Any]], list[str]]:
-    """Parse uploaded Excel file and return (devices, warnings)."""
+    """Parse uploaded Excel file with size/row caps and per-row validation warnings (L8, L9)."""
+    if len(content) > MAX_EXCEL_BYTES:
+        raise ValueError("Excel 文件超过 15 MB 大小上限")
     wb = load_workbook(io.BytesIO(content), data_only=True)
     ws = wb["设备清单"] if "设备清单" in wb.sheetnames else wb.active
     rows = list(ws.iter_rows(values_only=True))
     if not rows:
         raise ValueError("Excel 文件为空")
+    if len(rows) - 1 > MAX_EXCEL_ROWS:
+        raise ValueError(f"Excel 数据行超过上限 {MAX_EXCEL_ROWS} 行，请拆分后分批导入")
 
     header_row = [str(x or "").strip() for x in rows[0]]
     label_to_key = {label.replace("*", "").strip(): key for key, label, _ in DEVICE_COLUMNS}
@@ -312,8 +329,9 @@ def parse_devices_excel_with_report(content: bytes) -> tuple[list[dict[str, Any]
     if not ({"name", "bmc_ip", "ip"} & set(col_map.values())):
         raise ValueError("未在表头中找到「设备名称*」或「BMC/带外IP」列，请使用系统提供的新版 Excel 模版")
 
+    row_warnings: list[str] = []
     raw_items: list[dict[str, Any]] = []
-    for row in rows[1:]:
+    for row_num, row in enumerate(rows[1:], start=2):
         if not row or all(v is None or str(v).strip() == "" for v in row):
             continue
         item: dict[str, Any] = {}
@@ -327,14 +345,23 @@ def parse_devices_excel_with_report(content: bytes) -> tuple[list[dict[str, Any]
             if not text:
                 continue
             if key == "device_type":
-                item[key] = TYPE_FROM_CN.get(text, TYPE_FROM_CN.get(text.lower(), "server"))
+                mapped = TYPE_FROM_CN.get(text, TYPE_FROM_CN.get(text.lower()))
+                if mapped is None:
+                    row_warnings.append(f"第 {row_num} 行：无法识别设备类型「{text}」，已默认设为服务器")
+                    item[key] = "server"
+                else:
+                    item[key] = mapped
             elif key in {"redfish_port", "ipmi_port", "ssh_port"}:
                 try:
-                    item[key] = int(float(text))
+                    p = int(float(text))
+                    if 1 <= p <= 65535:
+                        item[key] = p
+                    else:
+                        row_warnings.append(f"第 {row_num} 行：{key} 端口 {p} 超出 1-65535 范围，已忽略并使用默认值")
                 except ValueError:
-                    pass
+                    row_warnings.append(f"第 {row_num} 行：{key} 端口「{text}」格式无效，已忽略并使用默认值")
             elif key == "preferred_protocols":
-                protos = [p.strip().lower() for p in text.replace("，", ",").split(",") if p.strip().lower() in {"redfish", "ipmi", "ssh"}]
+                protos = [p.strip().lower() for p in text.replace("，", ",").split(",") if p.strip().lower() in {"api", "redfish", "ipmi", "ssh"}]
                 if protos:
                     item[key] = protos
             elif key == "tags":
@@ -343,8 +370,15 @@ def parse_devices_excel_with_report(content: bytes) -> tuple[list[dict[str, Any]
                 item[key] = text
         if item:
             item.setdefault("device_type", "server")
+            # Validate extracted IP addresses (L8)
+            for ip_key, ip_lbl in (("ip", "管理IP"), ("bmc_ip", "BMC/带外IP")):
+                if item.get(ip_key):
+                    cand, _ = _clean_ip_field(str(item[ip_key]))
+                    if cand and not _is_valid_ip(cand):
+                        row_warnings.append(f"第 {row_num} 行：{ip_lbl}「{cand}」不是合法的 IPv4/IPv6 地址，请核查")
             raw_items.append(item)
-    return normalize_imported_devices(raw_items)
+    devices, norm_warnings = normalize_imported_devices(raw_items)
+    return devices, [*row_warnings[:50], *norm_warnings]
 
 
 def export_devices_excel_bytes(devices: list[dict[str, Any]], include_passwords: bool = True) -> bytes:
