@@ -55,7 +55,7 @@ const PERM_LABELS = {
 
 const state = {
   view: "dashboard",
-  version: "0.4.0",
+  version: "0.5.0",
   author: "lxlwork1028",
   copyright: "© 2026 lxlwork1028. All Rights Reserved.",
   brand: { app_title: "InspectTool", app_subtitle: "机房设备巡检平台", has_logo: false, logo_url: "" },
@@ -342,7 +342,7 @@ async function loadBootstrap() {
     api("/api/templates/info"),
     api("/api/tools/redfish-catalog").catch(() => ({ commands: [] })),
   ]);
-  state.version = setData.version || "0.4.0";
+  state.version = setData.version || "0.5.0";
   state.author = setData.author || "lxlwork1028";
   state.copyright = setData.copyright || "© 2026 lxlwork1028. All Rights Reserved.";
   if (setData.brand && typeof applyBrandUI === "function") applyBrandUI(setData.brand);
@@ -909,8 +909,9 @@ function renderDevices(root) {
   };
   document.getElementById("dev-asset-collect").onclick = () => {
     const ids = state.selectedDeviceIds.size ? [...state.selectedDeviceIds] : null;
-    startAssetCollect(ids);
+    openAssetCollectModal(ids);
   };
+  bindAssetJobBanner(root);
   document.getElementById("dev-batch-del").onclick = async () => {
     const ok = await confirmDialog({
       title: "确认批量删除设备",
@@ -992,23 +993,278 @@ function pollCheckJob(jobId) {
   }, 1000);
 }
 
+let _assetJobTimer = null;
+
 function renderAssetJobBanner(job) {
   const pct = job.total ? Math.round((job.completed / job.total) * 100) : 0;
+  const stMap = {
+    running: { label: "进行中", cls: "badge-info" },
+    paused: { label: "已暂停", cls: "badge-warning" },
+    stopping: { label: "正在停止…", cls: "badge-warning" },
+    cancelled: { label: "已停止", cls: "badge-neutral" },
+    completed: { label: "已完成", cls: "badge-success" },
+    failed: { label: "异常终止", cls: "badge-critical" },
+  };
+  const st = stMap[job.status] || { label: job.status || "处理中", cls: "badge-info" };
+  const activeNames = Array.isArray(job.current_devices) && job.current_devices.length
+    ? `当前：${job.current_devices.slice(0, 3).map(esc).join("、")}${job.current_devices.length > 3 ? ` 等 ${job.current_devices.length} 台` : ""}`
+    : "";
+  const canPause = job.status === "running";
+  const canResume = job.status === "paused";
+  const canStop = job.status === "running" || job.status === "paused";
+  const canDismiss = job.status === "completed" || job.status === "cancelled" || job.status === "failed";
   return `
-    <div style="margin-top:12px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
-      <div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px">
-        <strong>资产采集任务 ${job.status === "completed" ? "已完成" : "进行中"}</strong>
-        <span class="mono">${job.completed}/${job.total} (成功 ${job.succeeded} / 失败 ${job.failed})</span>
+    <div id="asset-job-banner" style="margin-top:12px;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2)">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;margin-bottom:6px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <strong>资产采集任务</strong>
+          <span class="badge ${st.cls}">${esc(st.label)}</span>
+          <span class="mono muted">${job.completed}/${job.total}（成功 ${job.succeeded || 0} / 失败 ${job.failed || 0}${job.skipped ? ` / 跳过 ${job.skipped}` : ""}）</span>
+          ${activeNames ? `<span class="muted" style="font-size:12px">${activeNames}</span>` : ""}
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          ${canPause ? `<button class="btn btn-sm" id="asset-job-pause">暂停</button>` : ""}
+          ${canResume ? `<button class="btn btn-sm btn-primary" id="asset-job-resume">继续</button>` : ""}
+          ${canStop ? `<button class="btn btn-sm btn-danger" id="asset-job-stop">停止</button>` : ""}
+          ${canDismiss ? `<button class="btn btn-sm btn-ghost" id="asset-job-dismiss">关闭</button>` : ""}
+        </div>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+      ${job.error ? `<div class="muted" style="color:var(--danger);font-size:12px;margin-top:6px">${esc(job.error)}</div>` : ""}
     </div>`;
 }
 
-async function startAssetCollect(deviceIds) {
+function bindAssetJobBanner(root) {
+  const job = state.activeAssetJob;
+  if (!job || !root) return;
+  const pBtn = root.querySelector("#asset-job-pause");
+  if (pBtn) pBtn.onclick = async () => {
+    try {
+      const res = await api(`/api/assets/jobs/${job.job_id}/pause`, { method: "POST" });
+      state.activeAssetJob = res.job;
+      toast("资产采集任务已暂停（进行中的请求结束后将停住）", "info");
+      if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+    } catch (err) { toast(err.message, "err"); }
+  };
+  const rBtn = root.querySelector("#asset-job-resume");
+  if (rBtn) rBtn.onclick = async () => {
+    try {
+      const res = await api(`/api/assets/jobs/${job.job_id}/resume`, { method: "POST" });
+      state.activeAssetJob = res.job;
+      toast("资产采集任务已继续", "info");
+      if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+      pollAssetJob(job.job_id);
+    } catch (err) { toast(err.message, "err"); }
+  };
+  const sBtn = root.querySelector("#asset-job-stop");
+  if (sBtn) sBtn.onclick = async () => {
+    try {
+      const res = await api(`/api/assets/jobs/${job.job_id}/stop`, { method: "POST" });
+      state.activeAssetJob = res.job;
+      toast("正在停止资产采集任务…", "warn");
+      if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+    } catch (err) { toast(err.message, "err"); }
+  };
+  const dBtn = root.querySelector("#asset-job-dismiss");
+  if (dBtn) dBtn.onclick = () => {
+    if (_assetJobTimer) { clearInterval(_assetJobTimer); _assetJobTimer = null; }
+    state.activeAssetJob = null;
+    if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+  };
+}
+
+function openAssetCollectModal(deviceIds) {
+  const scopeDesc = deviceIds && deviceIds.length
+    ? `当前已勾选 <strong>${deviceIds.length}</strong> 台设备`
+    : `未勾选特定设备，将针对当前客户<strong>全部启用设备</strong>（共 ${state.devices.filter(d => d.enabled !== false).length} 台）`;
+  let tab = "online";
+
+  const bodyHtml = `
+    <div class="tabs" style="margin-bottom:12px">
+      <button type="button" class="tab-btn active" id="ac-tab-online">在线采集资产信息</button>
+      <button type="button" class="tab-btn" id="ac-tab-offline">导入离线采集资产信息</button>
+    </div>
+    <div id="ac-pane-online">
+      <div class="muted" style="font-size:12.5px;margin-bottom:10px">
+        ${scopeDesc}。自动采集整机与各部件（CPU、内存、硬盘、RAID 卡、网卡、电源、风扇、主板/机箱等）的 <strong>PN 号 / SN 号</strong>；任务启动后支持<strong>暂停 / 继续 / 停止</strong>。
+      </div>
+      <div class="form-grid">
+        <div class="field span-2">
+          <label>允许使用的采集协议</label>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;padding-top:4px">
+            <label><input type="checkbox" class="ac-proto" value="api" checked /> 存储 REST API</label>
+            <label><input type="checkbox" class="ac-proto" value="redfish" checked /> Redfish（推荐，PN/SN 最全）</label>
+            <label><input type="checkbox" class="ac-proto" value="ipmi" checked /> IPMI FRU</label>
+            <label><input type="checkbox" class="ac-proto" value="ssh" checked /> SSH</label>
+          </div>
+        </div>
+        <div class="field">
+          <label>单指令超时（秒）</label>
+          <input type="number" id="ac-timeout" value="15" min="5" max="120" />
+        </div>
+        <div class="field">
+          <label>并发线程数</label>
+          <input type="number" id="ac-concurrency" value="5" min="1" max="20" />
+        </div>
+      </div>
+    </div>
+    <div id="ac-pane-offline" style="display:none">
+      <div class="muted" style="font-size:12.5px;margin-bottom:10px">
+        支持导入本平台资产 JSON、4 款单文件 Go 工具产出的 <code>results.zip</code> / <code>.json</code>，以及 H3C <code>.sds</code>、CF22000 <code>.zip</code>、PowerStore <code>.tgz</code>、TSR、onekeylog、交换机回显等离线采集包。
+      </div>
+      <div class="form-grid">
+        <div class="field span-2">
+          <label>方式一：上传文件（可多选）</label>
+          <input type="file" id="ac-off-files" multiple accept=".zip,.tgz,.gz,.tar,.sds,.json,.txt,.log" />
+        </div>
+        <div class="field span-2">
+          <label>方式二：本机路径导入（适合大包或批量目录）</label>
+          <div style="display:flex;gap:8px;align-items:flex-start">
+            <textarea id="ac-off-paths" rows="3" class="mono" style="flex:1" placeholder="每行一个绝对路径，或点击右侧弹窗选择"></textarea>
+            <button type="button" class="btn btn-sm" id="ac-off-browse">弹窗选择文件/目录</button>
+          </div>
+        </div>
+        <div class="field span-2">
+          <label><input type="checkbox" id="ac-off-create" checked /> 未匹配到已有设备时自动新增设备（按 IP / SN / 名称匹配）</label>
+        </div>
+      </div>
+    </div>
+  `;
+
+  openModal(
+    `采集资产信息 · ${state.currentCustomer}`,
+    bodyHtml,
+    [
+      { label: "取消" },
+      {
+        label: "开始在线采集",
+        cls: "btn-primary",
+        onClick: async () => {
+          if (tab === "online") {
+            const protos = [...document.querySelectorAll(".ac-proto:checked")].map(el => el.value);
+            if (!protos.length) return toast("请至少勾选一种采集协议", "warn");
+            const timeout = Math.max(5, Math.min(120, parseInt(document.getElementById("ac-timeout").value, 10) || 15));
+            const concurrency = Math.max(1, Math.min(20, parseInt(document.getElementById("ac-concurrency").value, 10) || 5));
+            closeModal();
+            await startAssetCollect(deviceIds, protos, timeout, concurrency);
+            return;
+          }
+          // Offline import
+          const fileInput = document.getElementById("ac-off-files");
+          const files = fileInput && fileInput.files ? [...fileInput.files] : [];
+          const paths = (document.getElementById("ac-off-paths").value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          const createMissing = !!document.getElementById("ac-off-create").checked;
+          if (!files.length && !paths.length) {
+            return toast("请先选择上传文件或填写/选择本机路径", "warn");
+          }
+          try {
+            let res;
+            if (files.length) {
+              const fd = new FormData();
+              files.forEach(f => fd.append("files", f));
+              fd.append("create_missing", createMissing ? "true" : "false");
+              res = await api(`/api/customers/${enc(state.currentCustomer)}/assets/import-offline`, { method: "POST", body: fd });
+            } else {
+              res = await api(`/api/customers/${enc(state.currentCustomer)}/assets/import-offline-local`, {
+                method: "POST",
+                json: { paths, create_missing: createMissing },
+              });
+            }
+            closeModal();
+            toast(`离线资产导入完成：更新 ${res.updated} 台、新增 ${res.created} 台、识别部件 ${res.total_components} 个${res.skipped ? `（跳过 ${res.skipped}）` : ""}`, res.errors && res.errors.length ? "warn" : "ok");
+            await loadCustomersOnly();
+            await loadCustomerData(state.currentCustomer);
+            if (state.view === "devices") renderDevices(document.getElementById("view-root"));
+          } catch (err) { toast(err.message, "err"); }
+        },
+      },
+    ]
+  );
+
+  setTimeout(() => {
+    const tOn = document.getElementById("ac-tab-online");
+    const tOff = document.getElementById("ac-tab-offline");
+    const pOn = document.getElementById("ac-pane-online");
+    const pOff = document.getElementById("ac-pane-offline");
+    const browse = document.getElementById("ac-off-browse");
+    const submitBtn = document.querySelector("#modal-footer .btn-primary");
+    const setTab = (next) => {
+      tab = next;
+      if (tOn) tOn.classList.toggle("active", tab === "online");
+      if (tOff) tOff.classList.toggle("active", tab === "offline");
+      if (pOn) pOn.style.display = tab === "online" ? "" : "none";
+      if (pOff) pOff.style.display = tab === "offline" ? "" : "none";
+      if (submitBtn) submitBtn.textContent = tab === "online" ? "开始在线采集" : "开始导入离线资产";
+    };
+    if (tOn) tOn.onclick = () => setTab("online");
+    if (tOff) tOff.onclick = () => setTab("offline");
+    if (browse) browse.onclick = () => {
+      const ta = document.getElementById("ac-off-paths");
+      openInlineOfflinePathPicker((picked) => {
+        if (ta) {
+          const cur = (ta.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+          ta.value = [...new Set([...cur, ...picked])].join("\n");
+        }
+      });
+    };
+  }, 0);
+}
+
+function openInlineOfflinePathPicker(onApply) {
+  const wrap = document.getElementById("ac-pane-offline");
+  if (!wrap) return;
+  let host = document.getElementById("ac-inline-fs");
+  if (!host) {
+    host = document.createElement("div");
+    host.id = "ac-inline-fs";
+    host.style.cssText = "margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--surface-2);max-height:240px;overflow:auto";
+    wrap.appendChild(host);
+  }
+  const loadDir = async (p = "") => {
+    host.innerHTML = `<div class="muted" style="font-size:12px">正在读取目录...</div>`;
+    try {
+      const data = await api(`/api/diag/fs/list?path=${enc(p)}&mode=all`);
+      const items = data.items || [];
+      host.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+          <span class="mono muted" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(data.current_path || "请选择盘符")}</span>
+          <div style="display:flex;gap:4px">
+            ${data.parent_path !== null && data.parent_path !== undefined ? `<button type="button" class="btn btn-sm" id="acfs-up">上一级</button>` : ""}
+            ${data.current_path ? `<button type="button" class="btn btn-sm btn-primary" id="acfs-pick-dir">选当前目录</button>` : ""}
+            <button type="button" class="btn btn-sm btn-ghost" id="acfs-close">收起</button>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:3px">
+          ${items.slice(0, 80).map(it => `
+            <div style="display:flex;justify-content:space-between;align-items:center;padding:3px 6px;border-radius:4px;background:var(--surface);font-size:12px">
+              <span class="mono" style="cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1" data-fs-open="${it.is_dir ? esc(it.path) : ""}" data-fs-pick="${esc(it.path)}">${it.is_dir ? "📁" : "📄"} ${esc(it.name)}</span>
+              <button type="button" class="btn btn-sm btn-ghost" style="padding:1px 6px;font-size:11px" data-fs-add="${esc(it.path)}">选择</button>
+            </div>`).join("") || `<div class="muted" style="font-size:12px">目录为空</div>`}
+        </div>`;
+      const up = host.querySelector("#acfs-up");
+      if (up) up.onclick = () => loadDir(data.parent_path || "");
+      const pd = host.querySelector("#acfs-pick-dir");
+      if (pd) pd.onclick = () => { onApply([data.current_path]); host.remove(); };
+      const cl = host.querySelector("#acfs-close");
+      if (cl) cl.onclick = () => host.remove();
+      host.querySelectorAll("[data-fs-open]").forEach(el => {
+        el.onclick = () => { if (el.dataset.fsOpen) loadDir(el.dataset.fsOpen); };
+      });
+      host.querySelectorAll("[data-fs-add]").forEach(el => {
+        el.onclick = () => { onApply([el.dataset.fsAdd]); toast(`已添加路径：${el.dataset.fsAdd}`, "info"); };
+      });
+    } catch (err) {
+      host.innerHTML = `<div style="color:var(--danger);font-size:12px">${esc(err.message)}</div>`;
+    }
+  };
+  loadDir(state.lastDiagBrowsePath || "");
+}
+
+async function startAssetCollect(deviceIds, protocols = null, timeout = 15, concurrency = 5) {
   try {
     const res = await api(`/api/customers/${enc(state.currentCustomer)}/assets/collect`, {
       method: "POST",
-      json: { device_ids: deviceIds, protocols: null, timeout: 15, concurrency: 5 },
+      json: { device_ids: deviceIds, protocols, timeout, concurrency },
     });
     state.activeAssetJob = res.job;
     toast("资产采集任务已启动", "info");
@@ -1018,19 +1274,30 @@ async function startAssetCollect(deviceIds) {
 }
 
 function pollAssetJob(jobId) {
-  const timer = setInterval(async () => {
+  if (_assetJobTimer) { clearInterval(_assetJobTimer); _assetJobTimer = null; }
+  _assetJobTimer = setInterval(async () => {
     try {
       const res = await api(`/api/assets/jobs/${jobId}`);
       state.activeAssetJob = res.job;
       if (state.view === "devices") renderDevices(document.getElementById("view-root"));
-      if (res.job.status === "completed") {
-        clearInterval(timer);
-        toast(`资产采集完成：成功 ${res.job.succeeded}，失败 ${res.job.failed}`, res.job.failed ? "warn" : "ok");
+      const st = res.job.status;
+      if (st === "completed" || st === "cancelled" || st === "failed") {
+        clearInterval(_assetJobTimer);
+        _assetJobTimer = null;
+        if (st === "completed") {
+          toast(`资产采集完成：成功 ${res.job.succeeded}，失败 ${res.job.failed}${res.job.skipped ? `，跳过 ${res.job.skipped}` : ""}`, res.job.failed ? "warn" : "ok");
+        } else if (st === "cancelled") {
+          toast(`资产采集已停止：成功 ${res.job.succeeded}，失败 ${res.job.failed}，跳过 ${res.job.skipped || 0}`, "warn");
+        } else {
+          toast(`资产采集异常终止：${res.job.error || ""}`, "err");
+        }
         await loadCustomerData(state.currentCustomer);
         if (state.view === "devices") renderDevices(document.getElementById("view-root"));
       }
-    } catch { clearInterval(timer); }
-  }, 1200);
+    } catch {
+      if (_assetJobTimer) { clearInterval(_assetJobTimer); _assetJobTimer = null; }
+    }
+  }, 1000);
 }
 
 // ---------- View 3: Inspect ----------
@@ -3095,7 +3362,7 @@ function openExportModal(kind) {
           <label><input type="radio" name="exp-fmt" value="json" /> JSON (.json)</label>
         </div>
       </div>
-      ${!isAssets ? `<div class="field span-2"><label><input type="checkbox" id="exp-pwd" /> 导出文件中包含设备账号密码（请妥善保管导出文件）</label></div>` : ""}
+      ${isAssets ? `<div class="field span-2 muted" style="font-size:12.5px">Excel 资产台账包含：<strong>总览</strong>（统计与图表）→ <strong>列表</strong>（含超链接跳转）→ <strong>每台设备独立详情页签</strong>（已采集设备列出全部部件 PN / SN；未采集设备导出基本信息）。</div>` : `<div class="field span-2"><label><input type="checkbox" id="exp-pwd" /> 导出文件中包含设备账号密码（请妥善保管导出文件）</label></div>`}
     </div>`,
     [
       { label: "取消" },

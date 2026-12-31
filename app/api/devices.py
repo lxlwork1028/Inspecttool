@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 
 from app.logging_setup import safe_error_detail
 from app.models import (
@@ -19,7 +20,12 @@ from app.models import (
     DeviceUpdate,
     ScanRequest,
 )
-from app.services import asset_collector, auth, connectivity, excel_service, scanner, storage
+from app.services import asset_collector, auth, connectivity, excel_service, offline_asset_importer, scanner, storage
+
+
+class OfflineAssetLocalRequest(BaseModel):
+    paths: list[str] = Field(..., min_length=1, max_length=200)
+    create_missing: bool = True
 
 router = APIRouter(tags=["devices"])
 
@@ -311,6 +317,106 @@ def get_asset_job(job_id: str, request: Request):
     if not auth.can_access_customer(user, job.get("customer_name", "")):
         raise HTTPException(status_code=403, detail="无权查看该客户任务")
     return {"job": job}
+
+
+@router.post("/api/assets/jobs/{job_id}/pause")
+def pause_asset_job(job_id: str, request: Request):
+    user = auth.require_user(request)
+    job = asset_collector.get_asset_collect_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="采集任务不存在")
+    if not auth.can_access_customer(user, job.get("customer_name", "")):
+        raise HTTPException(status_code=403, detail="无权操作该客户任务")
+    auth.require_perm(request, "can_inspect")
+    try:
+        return {"job": asset_collector.pause_asset_collect_job(job_id)}
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/assets/jobs/{job_id}/resume")
+def resume_asset_job(job_id: str, request: Request):
+    user = auth.require_user(request)
+    job = asset_collector.get_asset_collect_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="采集任务不存在")
+    if not auth.can_access_customer(user, job.get("customer_name", "")):
+        raise HTTPException(status_code=403, detail="无权操作该客户任务")
+    auth.require_perm(request, "can_inspect")
+    try:
+        return {"job": asset_collector.resume_asset_collect_job(job_id)}
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/assets/jobs/{job_id}/stop")
+def stop_asset_job(job_id: str, request: Request):
+    user = auth.require_user(request)
+    job = asset_collector.get_asset_collect_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="采集任务不存在")
+    if not auth.can_access_customer(user, job.get("customer_name", "")):
+        raise HTTPException(status_code=403, detail="无权操作该客户任务")
+    auth.require_perm(request, "can_inspect")
+    try:
+        return {"job": asset_collector.stop_asset_collect_job(job_id)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/api/customers/{customer_name}/assets/import-offline")
+async def import_offline_assets_upload(
+    customer_name: str,
+    request: Request,
+    files: list[UploadFile] = File(...),
+    create_missing: bool = Form(True),
+):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_manage_devices")
+    file_tuples: list[tuple[str, bytes]] = []
+    total = 0
+    for f in files[:50]:
+        content = await f.read()
+        total += len(content)
+        if total > 250 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="上传文件总大小超过 250 MB 上限")
+        file_tuples.append((f.filename or "offline_asset", content))
+    try:
+        return await run_in_threadpool(
+            offline_asset_importer.import_offline_assets_files,
+            customer_name,
+            file_tuples,
+            create_missing=create_missing,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=safe_error_detail("导入离线资产信息失败", exc))
+
+
+@router.post("/api/customers/{customer_name}/assets/import-offline-local")
+async def import_offline_assets_local(
+    customer_name: str,
+    payload: OfflineAssetLocalRequest,
+    request: Request,
+):
+    auth.require_customer_access(request, customer_name)
+    auth.require_perm(request, "can_manage_devices")
+    try:
+        return await run_in_threadpool(
+            offline_asset_importer.import_offline_assets_local_paths,
+            customer_name,
+            payload.paths,
+            create_missing=payload.create_missing,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=safe_error_detail("本地导入离线资产信息失败", exc))
 
 
 @router.get("/api/customers/{customer_name}/assets/export")

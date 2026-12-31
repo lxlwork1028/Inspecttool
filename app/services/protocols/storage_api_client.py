@@ -805,6 +805,62 @@ class StorageAPIClient:
         hw = snap.get("hardware") or {}
         drives = snap.get("drives") or []
         pools = snap.get("pools") or []
+        components: list[dict[str, str]] = []
+        if hw.get("vendor") or hw.get("model") or hw.get("serial_number"):
+            components.append({
+                "category": "主板/机箱",
+                "slot": "Array",
+                "name": str(hw.get("hostname") or hw.get("model") or "存储阵列"),
+                "manufacturer": str(hw.get("vendor") or ""),
+                "model": str(hw.get("model") or ""),
+                "part_number": str(hw.get("part_number") or ""),
+                "serial_number": str(hw.get("serial_number") or ""),
+                "spec": str(hw.get("controller_summary") or ""),
+                "firmware": str(hw.get("bmc_version") or ""),
+                "status": "正常" if not any(f["severity"] in {"critical", "warning"} for f in snap.get("findings", [])) else "告警",
+            })
+        for idx, dr in enumerate(drives[:120], start=1):
+            if not isinstance(dr, dict):
+                continue
+            model_sn = str(dr.get("model_sn") or "")
+            d_model, d_sn = "", ""
+            if " / " in model_sn:
+                parts = model_sn.split(" / ", 1)
+                d_model, d_sn = parts[0].strip(), parts[1].strip()
+            elif model_sn and model_sn != "-":
+                d_model = model_sn.strip()
+            components.append({
+                "category": "硬盘",
+                "slot": str(dr.get("name") or f"Disk{idx}"),
+                "name": str(dr.get("name") or f"磁盘 {idx}"),
+                "manufacturer": str(dr.get("vendor") or hw.get("vendor") or ""),
+                "model": str(dr.get("model") or d_model),
+                "part_number": str(dr.get("part_number") or ""),
+                "serial_number": str(dr.get("serial_number") or d_sn),
+                "spec": " / ".join(x for x in (str(dr.get("capacity") or ""), str(dr.get("media_proto") or "")) if x and x != "-"),
+                "firmware": str(dr.get("firmware") or ""),
+                "status": str(dr.get("status") or "-"),
+            })
+        for idx, pl in enumerate(pools[:60], start=1):
+            if not isinstance(pl, dict):
+                continue
+            spec_parts = [x for x in (
+                str(pl.get("raid") or ""),
+                f"总 {pl['total']}" if pl.get("total") and pl.get("total") != "-" else "",
+                f"已用 {pl['used_pct']}" if pl.get("used_pct") and pl.get("used_pct") != "-" else "",
+            ) if x and x != "-"]
+            components.append({
+                "category": "存储池",
+                "slot": f"Pool{idx}",
+                "name": str(pl.get("name") or f"存储池 {idx}"),
+                "manufacturer": str(hw.get("vendor") or ""),
+                "model": str(pl.get("raid") or ""),
+                "part_number": "",
+                "serial_number": "",
+                "spec": " / ".join(spec_parts),
+                "firmware": "",
+                "status": str(pl.get("status") or "-"),
+            })
         return {
             "vendor": str(hw.get("vendor") or ""),
             "model": str(hw.get("model") or ""),
@@ -823,6 +879,8 @@ class StorageAPIClient:
             "health_status": "critical" if any(f["severity"] == "critical" for f in snap.get("findings", [])) else ("warning" if any(f["severity"] == "warning" for f in snap.get("findings", [])) else "healthy"),
             "hostname": str(hw.get("hostname") or ""),
             "source_protocol": f"api({snap.get('family', self.detected_family)})",
+            "asset_source": "online",
+            "components": components,
             "raw_fields": {"storage_family": snap.get("family", self.detected_family)},
         }
 

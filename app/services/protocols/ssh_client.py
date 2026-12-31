@@ -228,7 +228,7 @@ class SSHClient:
         )
 
     def collect_asset(self) -> dict[str, Any]:
-        """Best-effort asset info collection for Linux servers via SSH."""
+        """Best-effort asset and component PN/SN collection for Linux servers via SSH."""
         ok_hn, hn, _ = self.exec_command("hostname", timeout=10)
         ok_cpu, cpu_cnt, _ = self.exec_command("nproc", timeout=10)
         ok_mem, mem_kb, _ = self.exec_command("awk '/MemTotal/{print $2}' /proc/meminfo", timeout=10)
@@ -236,17 +236,93 @@ class SSHClient:
         ok_sn, sn, _ = self.exec_command("cat /sys/class/dmi/id/product_serial 2>/dev/null", timeout=10)
         ok_model, model, _ = self.exec_command("cat /sys/class/dmi/id/product_name 2>/dev/null", timeout=10)
         ok_vendor, vendor, _ = self.exec_command("cat /sys/class/dmi/id/sys_vendor 2>/dev/null", timeout=10)
+        ok_bsn, bsn, _ = self.exec_command("cat /sys/class/dmi/id/board_serial 2>/dev/null", timeout=8)
+        ok_bname, bname, _ = self.exec_command("cat /sys/class/dmi/id/board_name 2>/dev/null", timeout=8)
+        ok_bv, bv, _ = self.exec_command("cat /sys/class/dmi/id/bios_version 2>/dev/null", timeout=8)
         mem_gb = None
         if ok_mem and mem_kb.strip().isdigit():
             mem_gb = round(int(mem_kb.strip()) / (1024 * 1024), 1)
         cpu_count = int(cpu_cnt.strip()) if ok_cpu and cpu_cnt.strip().isdigit() else None
         if not (ok_hn or ok_cpu or ok_mem or ok_os):
             raise RuntimeError("SSH 获取基础信息失败（该设备可能是非 Linux 设备）")
+
+        components: list[dict[str, str]] = []
+        if (ok_sn and sn.strip()) or (ok_bsn and bsn.strip()) or (ok_model and model.strip()):
+            components.append({
+                "category": "主板/机箱",
+                "slot": "System/Board",
+                "name": bname.strip() if (ok_bname and bname.strip()) else "主板/整机",
+                "manufacturer": vendor.strip() if ok_vendor else "",
+                "model": model.strip() if ok_model else "",
+                "part_number": "",
+                "serial_number": (sn.strip() if ok_sn else "") or (bsn.strip() if ok_bsn else ""),
+                "spec": "",
+                "firmware": bv.strip() if ok_bv else "",
+                "status": "正常",
+            })
+
+        # Best-effort dmidecode for CPU / DIMM PN & SN (requires root/sudo NOPASSWD; silently skips if unavailable)
+        ok_dmi, dmi_out, _ = self.exec_command("dmidecode -t processor,memory 2>/dev/null", timeout=10)
+        if ok_dmi and dmi_out:
+            cur_type = ""
+            cur_kv: dict[str, str] = {}
+
+            def _flush_dmi() -> None:
+                if cur_type == "processor":
+                    m = cur_kv.get("version") or cur_kv.get("family") or ""
+                    if m and "not specified" not in m.lower() and "unknown" not in cur_kv.get("status", "").lower():
+                        components.append({
+                            "category": "CPU",
+                            "slot": cur_kv.get("socket designation", ""),
+                            "name": m,
+                            "manufacturer": cur_kv.get("manufacturer", ""),
+                            "model": m,
+                            "part_number": cur_kv.get("part number", ""),
+                            "serial_number": cur_kv.get("serial number", ""),
+                            "spec": " / ".join(x for x in (
+                                f"{cur_kv['core count']}C" if cur_kv.get("core count") else "",
+                                f"{cur_kv['thread count']}T" if cur_kv.get("thread count") else "",
+                                cur_kv.get("max speed", ""),
+                            ) if x),
+                            "firmware": "",
+                            "status": "正常",
+                        })
+                elif cur_type == "memory":
+                    sz = cur_kv.get("size", "")
+                    if sz and "no module" not in sz.lower() and "not installed" not in sz.lower():
+                        components.append({
+                            "category": "内存",
+                            "slot": cur_kv.get("locator", ""),
+                            "name": cur_kv.get("locator") or "DIMM",
+                            "manufacturer": cur_kv.get("manufacturer", ""),
+                            "model": cur_kv.get("type", ""),
+                            "part_number": cur_kv.get("part number", ""),
+                            "serial_number": cur_kv.get("serial number", ""),
+                            "spec": " / ".join(x for x in (sz, cur_kv.get("type", ""), cur_kv.get("speed", "")) if x and x != "Unknown"),
+                            "firmware": "",
+                            "status": "正常",
+                        })
+
+            for line in dmi_out.splitlines():
+                s = line.strip()
+                if s == "Processor Information":
+                    _flush_dmi(); cur_type = "processor"; cur_kv = {}
+                elif s == "Memory Device":
+                    _flush_dmi(); cur_type = "memory"; cur_kv = {}
+                elif s.startswith("Handle "):
+                    _flush_dmi(); cur_type = ""; cur_kv = {}
+                elif cur_type and ":" in s:
+                    k, v = s.split(":", 1)
+                    vv = v.strip()
+                    if vv and vv.lower() not in {"not specified", "unknown", "to be filled by o.e.m.", "none"}:
+                        cur_kv[k.strip().lower()] = vv
+            _flush_dmi()
+
         return {
             "vendor": vendor.strip() if ok_vendor else "",
             "model": model.strip() if ok_model else "",
             "serial_number": sn.strip() if ok_sn else "",
-            "bios_version": "",
+            "bios_version": bv.strip() if ok_bv else "",
             "bmc_version": "",
             "os_or_firmware": os_rel.strip() if ok_os else "",
             "cpu_summary": f"{cpu_count} vCPU" if cpu_count else "",
@@ -260,6 +336,8 @@ class SSHClient:
             "health_status": "",
             "hostname": hn.strip() if ok_hn else "",
             "source_protocol": "ssh",
+            "asset_source": "online",
+            "components": components,
             "raw_fields": {},
         }
 

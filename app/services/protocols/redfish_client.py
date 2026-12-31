@@ -23,6 +23,10 @@ class RedfishAuthError(RuntimeError):
     """Authentication/authorization failed (HTTP 401/403)."""
 
 
+class RedfishCancelled(RuntimeError):
+    """Operation cancelled by user stop request."""
+
+
 def _format_url_host(host: str) -> str:
     h = (host or "").strip()
     if ":" in h and not h.startswith("["):
@@ -56,6 +60,7 @@ class RedfishClient:
         verify_ssl: bool = False,
         timeout: int = 20,
         deadline: float | None = None,
+        cancel_event: Any = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -64,6 +69,7 @@ class RedfishClient:
         self.verify_ssl = verify_ssl
         self.timeout = max(1, int(timeout))
         self.deadline = deadline
+        self.cancel_event = cancel_event
         self.base_url = f"https://{_format_url_host(host)}:{port}"
         self._client: httpx.Client | None = None
         self._session_uri: str | None = None
@@ -78,6 +84,8 @@ class RedfishClient:
         self.close()
 
     def _check_deadline(self) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise RedfishCancelled(f"已取消采集设备 {self.host}")
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise TimeoutError(f"Redfish 设备 {self.host} 已超出单设备总超时限制")
 
@@ -305,7 +313,7 @@ class RedfishClient:
             )
 
     def collect_asset(self) -> dict[str, Any]:
-        """Collect standardized hardware asset summary from Redfish."""
+        """Collect standardized hardware asset summary and full component PN/SN inventory from Redfish."""
         sys_uri = f"/redfish/v1/Systems/{self._ids['system_id']}"
         ch_uri = f"/redfish/v1/Chassis/{self._ids['chassis_id']}"
         mgr_uri = f"/redfish/v1/Managers/{self._ids['manager_id']}"
@@ -315,10 +323,14 @@ class RedfishClient:
         manager: dict[str, Any] = {}
         try:
             chassis = self.get_json(ch_uri)
+        except RedfishCancelled:
+            raise
         except Exception as exc:
             _LOG.debug("Chassis fetch failed on %s: %s", self.host, exc)
         try:
             manager = self.get_json(mgr_uri)
+        except RedfishCancelled:
+            raise
         except Exception as exc:
             _LOG.debug("Manager fetch failed on %s: %s", self.host, exc)
 
@@ -326,6 +338,194 @@ class RedfishClient:
         mem_summary = system.get("MemorySummary", {}) if isinstance(system.get("MemorySummary"), dict) else {}
         status = system.get("Status", {}) if isinstance(system.get("Status"), dict) else {}
 
+        def _st_text(obj: dict[str, Any]) -> str:
+            st = obj.get("Status") if isinstance(obj.get("Status"), dict) else {}
+            state = str(st.get("State") or "").strip()
+            health = str(st.get("Health") or st.get("HealthRollup") or "").strip()
+            if state.lower() == "absent":
+                return "不在位"
+            if health.lower() == "ok":
+                return "正常"
+            if health.lower() == "warning":
+                return "告警"
+            if health.lower() == "critical":
+                return "严重"
+            return health or state or "-"
+
+        def _is_absent(obj: dict[str, Any]) -> bool:
+            st = obj.get("Status") if isinstance(obj.get("Status"), dict) else {}
+            return str(st.get("State") or "").strip().lower() == "absent"
+
+        def _add_comp(
+            category: str,
+            *,
+            slot: str = "",
+            name: str = "",
+            manufacturer: str = "",
+            model: str = "",
+            part_number: str = "",
+            serial_number: str = "",
+            spec: str = "",
+            firmware: str = "",
+            status_txt: str = "",
+        ) -> None:
+            components.append({
+                "category": category,
+                "slot": str(slot or "").strip(),
+                "name": str(name or "").strip(),
+                "manufacturer": str(manufacturer or "").strip(),
+                "model": str(model or "").strip(),
+                "part_number": str(part_number or "").strip(),
+                "serial_number": str(serial_number or "").strip(),
+                "spec": str(spec or "").strip(),
+                "firmware": str(firmware or "").strip(),
+                "status": str(status_txt or "").strip() or "-",
+            })
+
+        components: list[dict[str, str]] = []
+
+        mfr = str(system.get("Manufacturer") or chassis.get("Manufacturer") or "").strip()
+        # Match srv_inspect_tool convention: Dell prefers SKU (Service Tag), others prefer SerialNumber
+        if "dell" in mfr.lower():
+            sn = str(system.get("SKU") or system.get("SerialNumber") or chassis.get("SerialNumber") or "").strip()
+        else:
+            sn = str(system.get("SerialNumber") or system.get("SKU") or chassis.get("SerialNumber") or "").strip()
+
+        # 1. Chassis / System / Manager
+        _add_comp(
+            "主板/机箱",
+            slot="System",
+            name=str(system.get("Name") or "整机系统"),
+            manufacturer=mfr,
+            model=str(system.get("Model") or chassis.get("Model") or ""),
+            part_number=str(system.get("PartNumber") or chassis.get("PartNumber") or ""),
+            serial_number=sn,
+            spec=f"SKU: {system.get('SKU')}" if system.get("SKU") else "",
+            firmware=str(system.get("BiosVersion") or ""),
+            status_txt=_st_text(system),
+        )
+        if chassis and (chassis.get("SerialNumber") or chassis.get("PartNumber")):
+            _add_comp(
+                "主板/机箱",
+                slot=str(chassis.get("Id") or "Chassis"),
+                name=str(chassis.get("Name") or "机箱"),
+                manufacturer=str(chassis.get("Manufacturer") or mfr),
+                model=str(chassis.get("Model") or ""),
+                part_number=str(chassis.get("PartNumber") or ""),
+                serial_number=str(chassis.get("SerialNumber") or ""),
+                spec=f"资产标签: {chassis.get('AssetTag')}" if chassis.get("AssetTag") else "",
+                firmware="",
+                status_txt=_st_text(chassis),
+            )
+        if manager and (manager.get("FirmwareVersion") or manager.get("Model")):
+            _add_comp(
+                "主板/机箱",
+                slot=str(manager.get("Id") or "BMC"),
+                name=str(manager.get("Name") or "BMC/带外管理卡"),
+                manufacturer=str(manager.get("Manufacturer") or mfr),
+                model=str(manager.get("Model") or ""),
+                part_number=str(manager.get("PartNumber") or ""),
+                serial_number=str(manager.get("SerialNumber") or ""),
+                spec="",
+                firmware=str(manager.get("FirmwareVersion") or ""),
+                status_txt=_st_text(manager),
+            )
+
+        # 2. CPUs
+        cpu_count_actual = 0
+        cpu_model_actual = ""
+        try:
+            proc_col = self.get_json(f"{sys_uri}/Processors")
+            for ref in (proc_col.get("Members") or [])[:16]:
+                oid = ref.get("@odata.id") if isinstance(ref, dict) else None
+                if not oid:
+                    continue
+                self._check_deadline()
+                try:
+                    p = self.get_json(oid)
+                except RedfishCancelled:
+                    raise
+                except Exception:
+                    continue
+                if _is_absent(p):
+                    continue
+                cpu_count_actual += 1
+                pmodel = str(p.get("Model") or "").strip()
+                if pmodel and not cpu_model_actual:
+                    cpu_model_actual = pmodel
+                specs = []
+                if p.get("TotalCores"):
+                    specs.append(f"{p['TotalCores']}C")
+                if p.get("TotalThreads"):
+                    specs.append(f"{p['TotalThreads']}T")
+                if p.get("MaxSpeedMHz"):
+                    specs.append(f"{p['MaxSpeedMHz']} MHz")
+                _add_comp(
+                    "CPU",
+                    slot=str(p.get("Socket") or p.get("Id") or ""),
+                    name=str(p.get("Name") or p.get("Id") or "CPU"),
+                    manufacturer=str(p.get("Manufacturer") or ""),
+                    model=pmodel,
+                    part_number=str(p.get("PartNumber") or ""),
+                    serial_number=str(p.get("SerialNumber") or ""),
+                    spec=" / ".join(specs),
+                    firmware=str((p.get("ProcessorId") or {}).get("Step") or ""),
+                    status_txt=_st_text(p),
+                )
+        except RedfishCancelled:
+            raise
+        except Exception as exc:
+            _LOG.debug("Processors asset fetch failed on %s: %s", self.host, exc)
+
+        # 3. Memory DIMMs
+        mem_dimm_count = 0
+        mem_total_mib = 0.0
+        try:
+            mem_col = self.get_json(f"{sys_uri}/Memory")
+            for ref in (mem_col.get("Members") or [])[:64]:
+                oid = ref.get("@odata.id") if isinstance(ref, dict) else None
+                if not oid:
+                    continue
+                self._check_deadline()
+                try:
+                    mm = self.get_json(oid)
+                except RedfishCancelled:
+                    raise
+                except Exception:
+                    continue
+                cap = mm.get("CapacityMiB")
+                if _is_absent(mm) or (cap is None and not mm.get("SerialNumber") and not mm.get("PartNumber")):
+                    continue
+                if isinstance(cap, (int, float)) and cap <= 0 and not mm.get("SerialNumber"):
+                    continue
+                mem_dimm_count += 1
+                if isinstance(cap, (int, float)) and cap > 0:
+                    mem_total_mib += float(cap)
+                specs = []
+                if isinstance(cap, (int, float)) and cap > 0:
+                    specs.append(f"{cap / 1024:.0f} GiB" if cap >= 1024 and cap % 1024 == 0 else f"{cap / 1024:.1f} GiB")
+                if mm.get("MemoryDeviceType"):
+                    specs.append(str(mm["MemoryDeviceType"]))
+                if mm.get("OperatingSpeedMhz"):
+                    specs.append(f"{mm['OperatingSpeedMhz']} MT/s")
+                _add_comp(
+                    "内存",
+                    slot=str(mm.get("DeviceLocator") or mm.get("Id") or ""),
+                    name=str(mm.get("Name") or mm.get("DeviceLocator") or "DIMM"),
+                    manufacturer=str(mm.get("Manufacturer") or ""),
+                    model=str(mm.get("MemoryType") or mm.get("BaseModuleType") or ""),
+                    part_number=str(mm.get("PartNumber") or ""),
+                    serial_number=str(mm.get("SerialNumber") or ""),
+                    spec=" / ".join(specs),
+                    firmware=str(mm.get("FirmwareRevision") or ""),
+                    status_txt=_st_text(mm),
+                )
+        except RedfishCancelled:
+            raise
+        except Exception as exc:
+            _LOG.debug("Memory asset fetch failed on %s: %s", self.host, exc)
+
+        # 4. Storage controllers & drives
         disk_count = 0
         total_disk_gb = 0.0
         storage_notes: list[str] = []
@@ -335,20 +535,65 @@ class RedfishClient:
                 oid = m.get("@odata.id")
                 if not oid:
                     continue
+                self._check_deadline()
                 st = self.get_json(oid)
+                for ctrl in (st.get("StorageControllers") or [])[:4]:
+                    if not isinstance(ctrl, dict):
+                        continue
+                    _add_comp(
+                        "RAID/存储控制器",
+                        slot=str(st.get("Id") or ctrl.get("MemberId") or ""),
+                        name=str(ctrl.get("Name") or st.get("Name") or "RAID 控制器"),
+                        manufacturer=str(ctrl.get("Manufacturer") or ""),
+                        model=str(ctrl.get("Model") or ""),
+                        part_number=str(ctrl.get("PartNumber") or ""),
+                        serial_number=str(ctrl.get("SerialNumber") or ""),
+                        spec=f"速率 {ctrl['SpeedGbps']} Gbps" if ctrl.get("SpeedGbps") else "",
+                        firmware=str(ctrl.get("FirmwareVersion") or ""),
+                        status_txt=_st_text(ctrl),
+                    )
                 drives = st.get("Drives") or []
-                for drv_ref in drives[:32]:
+                for drv_ref in drives[:64]:
                     d_oid = drv_ref.get("@odata.id") if isinstance(drv_ref, dict) else None
                     if not d_oid:
                         continue
+                    self._check_deadline()
                     try:
                         d = self.get_json(d_oid)
+                        if _is_absent(d):
+                            continue
                         disk_count += 1
                         cap_bytes = d.get("CapacityBytes")
+                        cap_str = ""
                         if isinstance(cap_bytes, (int, float)) and cap_bytes > 0:
-                            total_disk_gb += cap_bytes / (1024 ** 3)
+                            gb = cap_bytes / (1024 ** 3)
+                            total_disk_gb += gb
+                            cap_str = f"{gb / 1024:.2f} TiB" if gb >= 1024 else f"{gb:.1f} GiB"
+                        specs = [x for x in (cap_str, str(d.get("MediaType") or ""), str(d.get("Protocol") or "")) if x]
+                        loc = ""
+                        ploc = d.get("PhysicalLocation")
+                        if isinstance(ploc, dict):
+                            pinfo = ploc.get("PartLocation") or {}
+                            if isinstance(pinfo, dict) and pinfo.get("ServiceLabel"):
+                                loc = str(pinfo["ServiceLabel"])
+                        _add_comp(
+                            "硬盘",
+                            slot=str(loc or d.get("Id") or ""),
+                            name=str(d.get("Name") or d.get("Id") or "Drive"),
+                            manufacturer=str(d.get("Manufacturer") or ""),
+                            model=str(d.get("Model") or ""),
+                            part_number=str(d.get("PartNumber") or ""),
+                            serial_number=str(d.get("SerialNumber") or ""),
+                            spec=" / ".join(specs),
+                            firmware=str(d.get("Revision") or ""),
+                            status_txt=_st_text(d),
+                        )
+                    except RedfishCancelled:
+                        raise
                     except Exception:
                         disk_count += 1
+        except RedfishCancelled:
+            raise
         except Exception as exc:
             _LOG.debug("Storage asset fetch failed on %s: %s", self.host, exc)
 
@@ -360,27 +605,179 @@ class RedfishClient:
             else:
                 storage_notes.append(f"{disk_count} 块硬盘")
 
+        # 5. Network Adapters & Ethernet Interfaces
         nic_summary = ""
         try:
+            na_col = None
+            try:
+                na_col = self.get_json(f"{ch_uri}/NetworkAdapters")
+            except RedfishCancelled:
+                raise
+            except Exception:
+                na_col = None
+            if na_col and na_col.get("Members"):
+                for ref in (na_col.get("Members") or [])[:24]:
+                    oid = ref.get("@odata.id") if isinstance(ref, dict) else None
+                    if not oid:
+                        continue
+                    self._check_deadline()
+                    try:
+                        na = self.get_json(oid)
+                        if _is_absent(na):
+                            continue
+                        ctrls = na.get("Controllers") or []
+                        fw = str(ctrls[0].get("FirmwarePackageVersion") or "") if ctrls and isinstance(ctrls[0], dict) else ""
+                        _add_comp(
+                            "网卡/FC HBA",
+                            slot=str(na.get("Id") or ""),
+                            name=str(na.get("Name") or "网络适配器"),
+                            manufacturer=str(na.get("Manufacturer") or ""),
+                            model=str(na.get("Model") or ""),
+                            part_number=str(na.get("PartNumber") or ""),
+                            serial_number=str(na.get("SerialNumber") or ""),
+                            spec=str(na.get("SKU") or ""),
+                            firmware=fw,
+                            status_txt=_st_text(na),
+                        )
+                    except RedfishCancelled:
+                        raise
+                    except Exception:
+                        continue
+        except RedfishCancelled:
+            raise
+        except Exception as exc:
+            _LOG.debug("NetworkAdapters fetch failed on %s: %s", self.host, exc)
+
+        try:
             eth_col = self.get_json(f"{sys_uri}/EthernetInterfaces")
-            cnt = len(eth_col.get("Members") or [])
-            if cnt:
-                nic_summary = f"{cnt} 个网口"
+            eth_members = eth_col.get("Members") or []
+            if eth_members:
+                nic_summary = f"{len(eth_members)} 个网口"
+                for ref in eth_members[:24]:
+                    oid = ref.get("@odata.id") if isinstance(ref, dict) else None
+                    if not oid:
+                        continue
+                    self._check_deadline()
+                    try:
+                        eth = self.get_json(oid)
+                        if _is_absent(eth):
+                            continue
+                        specs = [x for x in (
+                            f"MAC: {eth['MACAddress']}" if eth.get("MACAddress") else "",
+                            f"{eth['SpeedMbps']} Mbps" if eth.get("SpeedMbps") else "",
+                        ) if x]
+                        _add_comp(
+                            "网卡/FC HBA",
+                            slot=str(eth.get("Id") or ""),
+                            name=str(eth.get("Name") or eth.get("Id") or "网口"),
+                            manufacturer="",
+                            model="",
+                            part_number="",
+                            serial_number="",
+                            spec=" / ".join(specs),
+                            firmware="",
+                            status_txt=_st_text(eth),
+                        )
+                    except RedfishCancelled:
+                        raise
+                    except Exception:
+                        continue
+        except RedfishCancelled:
+            raise
         except Exception as exc:
             _LOG.debug("NIC asset fetch failed on %s: %s", self.host, exc)
 
-        cpu_count = proc_summary.get("Count")
-        cpu_model = proc_summary.get("Model", "")
-        cpu_text = f"{cpu_count}x {cpu_model}".strip() if cpu_count and cpu_model else (str(cpu_model) or (f"{cpu_count} 颗" if cpu_count else ""))
-        mem_gb = mem_summary.get("TotalSystemMemoryGiB")
-        mem_text = f"{mem_gb} GiB" if mem_gb is not None else ""
+        # 6. PCIe Devices
+        try:
+            pcie_col = self.get_json(f"{sys_uri}/PCIeDevices")
+            for ref in (pcie_col.get("Members") or [])[:32]:
+                oid = ref.get("@odata.id") if isinstance(ref, dict) else None
+                if not oid:
+                    continue
+                self._check_deadline()
+                try:
+                    pd = self.get_json(oid)
+                    if _is_absent(pd):
+                        continue
+                    _add_comp(
+                        "PCIe/加速卡",
+                        slot=str(pd.get("Id") or ""),
+                        name=str(pd.get("Name") or pd.get("Id") or "PCIe 设备"),
+                        manufacturer=str(pd.get("Manufacturer") or ""),
+                        model=str(pd.get("Model") or ""),
+                        part_number=str(pd.get("PartNumber") or ""),
+                        serial_number=str(pd.get("SerialNumber") or ""),
+                        spec=str(pd.get("DeviceType") or pd.get("SKU") or ""),
+                        firmware=str(pd.get("FirmwareVersion") or ""),
+                        status_txt=_st_text(pd),
+                    )
+                except RedfishCancelled:
+                    raise
+                except Exception:
+                    continue
+        except RedfishCancelled:
+            raise
+        except Exception as exc:
+            _LOG.debug("PCIeDevices fetch failed on %s: %s", self.host, exc)
 
-        mfr = str(system.get("Manufacturer") or chassis.get("Manufacturer") or "").strip()
-        # Match srv_inspect_tool convention: Dell prefers SKU (Service Tag), others prefer SerialNumber
-        if "dell" in mfr.lower():
-            sn = str(system.get("SKU") or system.get("SerialNumber") or chassis.get("SerialNumber") or "").strip()
-        else:
-            sn = str(system.get("SerialNumber") or system.get("SKU") or chassis.get("SerialNumber") or "").strip()
+        # 7. Power Supplies (PSU)
+        try:
+            pwr = self.get_json(f"{ch_uri}/Power")
+            for idx, psu in enumerate((pwr.get("PowerSupplies") or [])[:12], start=1):
+                if not isinstance(psu, dict) or _is_absent(psu):
+                    continue
+                watts = psu.get("PowerCapacityWatts") or psu.get("LastPowerOutputWatts")
+                _add_comp(
+                    "电源",
+                    slot=str(psu.get("MemberId") or f"PSU{idx}"),
+                    name=str(psu.get("Name") or f"PSU {idx}"),
+                    manufacturer=str(psu.get("Manufacturer") or ""),
+                    model=str(psu.get("Model") or ""),
+                    part_number=str(psu.get("PartNumber") or ""),
+                    serial_number=str(psu.get("SerialNumber") or ""),
+                    spec=f"{watts} W" if watts else "",
+                    firmware=str(psu.get("FirmwareVersion") or ""),
+                    status_txt=_st_text(psu),
+                )
+        except RedfishCancelled:
+            raise
+        except Exception as exc:
+            _LOG.debug("Power asset fetch failed on %s: %s", self.host, exc)
+
+        # 8. Fans
+        try:
+            th = self.get_json(f"{ch_uri}/Thermal")
+            for idx, fan in enumerate((th.get("Fans") or [])[:20], start=1):
+                if not isinstance(fan, dict) or _is_absent(fan):
+                    continue
+                reading = fan.get("Reading")
+                unit = str(fan.get("ReadingUnits") or "")
+                _add_comp(
+                    "风扇",
+                    slot=str(fan.get("MemberId") or f"FAN{idx}"),
+                    name=str(fan.get("Name") or fan.get("FanName") or f"FAN {idx}"),
+                    manufacturer=str(fan.get("Manufacturer") or ""),
+                    model=str(fan.get("Model") or ""),
+                    part_number=str(fan.get("PartNumber") or ""),
+                    serial_number=str(fan.get("SerialNumber") or ""),
+                    spec=f"{reading} {unit}".strip() if reading is not None else "",
+                    firmware="",
+                    status_txt=_st_text(fan),
+                )
+        except RedfishCancelled:
+            raise
+        except Exception as exc:
+            _LOG.debug("Thermal asset fetch failed on %s: %s", self.host, exc)
+
+        cpu_count = proc_summary.get("Count") or cpu_count_actual or None
+        cpu_model = str(proc_summary.get("Model") or cpu_model_actual or "").strip()
+        cpu_text = f"{cpu_count}x {cpu_model}".strip() if cpu_count and cpu_model else (cpu_model or (f"{cpu_count} 颗" if cpu_count else ""))
+        mem_gb = mem_summary.get("TotalSystemMemoryGiB")
+        if mem_gb is None and mem_total_mib > 0:
+            mem_gb = round(mem_total_mib / 1024, 1)
+        mem_text = f"{mem_gb} GiB" if mem_gb is not None else ""
+        if mem_dimm_count and mem_text:
+            mem_text = f"{mem_text} ({mem_dimm_count} 条)"
 
         return {
             "vendor": mfr,
@@ -400,6 +797,8 @@ class RedfishClient:
             "health_status": str(status.get("HealthRollup") or status.get("Health") or "").strip(),
             "hostname": str(system.get("HostName") or "").strip(),
             "source_protocol": "redfish",
+            "asset_source": "online",
+            "components": components,
             "raw_fields": {
                 "system_uri": sys_uri,
                 "part_number": system.get("PartNumber", ""),
@@ -410,7 +809,7 @@ class RedfishClient:
         }
 
 
-def open_redfish(device: dict[str, Any], timeout: int = 20, deadline: float | None = None) -> RedfishClient:
+def open_redfish(device: dict[str, Any], timeout: int = 20, deadline: float | None = None, cancel_event: Any = None) -> RedfishClient:
     host = target_mgmt_ip(device, "redfish")
     return RedfishClient(
         host=host,
@@ -420,4 +819,5 @@ def open_redfish(device: dict[str, Any], timeout: int = 20, deadline: float | No
         verify_ssl=bool(device.get("verify_ssl", False)),
         timeout=timeout,
         deadline=deadline,
+        cancel_event=cancel_event,
     )

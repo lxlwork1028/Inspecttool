@@ -300,14 +300,51 @@ class IPMIClient:
         ok_pw, pw_out, _ = self.exec_raw("power status")
 
         fields: dict[str, str] = {}
+        fru_sections: list[tuple[str, dict[str, str]]] = []
         if ok_fru:
+            cur_name = "Builtin FRU"
+            cur_map: dict[str, str] = {}
             for line in fru_out.splitlines():
+                stripped = line.strip()
+                if stripped.lower().startswith("fru device description"):
+                    if cur_map:
+                        fru_sections.append((cur_name, cur_map))
+                    cur_name = stripped.split(":", 1)[-1].strip() or "FRU"
+                    cur_map = {}
+                    continue
                 if ":" in line:
                     k, v = line.split(":", 1)
                     k_clean = k.strip().lower()
                     v_clean = v.strip()
+                    if v_clean and k_clean not in cur_map:
+                        cur_map[k_clean] = v_clean
                     if v_clean and k_clean not in fields:
                         fields[k_clean] = v_clean
+            if cur_map:
+                fru_sections.append((cur_name, cur_map))
+
+        components: list[dict[str, str]] = []
+        for idx, (sec_name, fm) in enumerate(fru_sections[:40], start=1):
+            pn = fm.get("product part number") or fm.get("board part number") or fm.get("chassis part number") or ""
+            sn_val = fm.get("product serial") or fm.get("board serial") or fm.get("chassis serial") or ""
+            mfg = fm.get("product manufacturer") or fm.get("board mfg") or ""
+            mod = fm.get("product name") or fm.get("board product") or ""
+            if not any((pn, sn_val, mod)):
+                continue
+            low_sec = sec_name.lower()
+            cat = "电源" if ("psu" in low_sec or "power" in low_sec) else ("风扇" if "fan" in low_sec else ("主板/机箱" if ("builtin" in low_sec or "main" in low_sec or "board" in low_sec or "chassis" in low_sec) else "其他部件"))
+            components.append({
+                "category": cat,
+                "slot": f"FRU{idx}",
+                "name": sec_name,
+                "manufacturer": mfg,
+                "model": mod,
+                "part_number": pn,
+                "serial_number": sn_val,
+                "spec": fm.get("product version") or "",
+                "firmware": "",
+                "status": "在位",
+            })
 
         bmc_ver = ""
         if ok_mc:
@@ -350,6 +387,8 @@ class IPMIClient:
             "health_status": "",
             "hostname": "",
             "source_protocol": f"ipmi({self.backend})",
+            "asset_source": "online",
+            "components": components,
             "raw_fields": {"fru_fields_count": len(fields)},
         }
 
