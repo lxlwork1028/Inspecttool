@@ -55,20 +55,28 @@ const PERM_LABELS = {
 
 const state = {
   view: "dashboard",
-  version: "0.3.0",
+  version: "0.4.0",
   author: "lxlwork1028",
   copyright: "© 2026 lxlwork1028. All Rights Reserved.",
+  brand: { app_title: "InspectTool", app_subtitle: "机房设备巡检平台", has_logo: false, logo_url: "" },
   keySource: null,
   currentUser: null,
   users: [],
   helpMarkdown: "",
+  apiRefMarkdown: "",
+  helpTab: "help",
   customers: [],
   currentCustomer: localStorage.getItem("inspecttool_customer") || "",
   devices: [],
   tools: [],
+  offlineTools: [],
+  reportPresets: [],
   redfishCatalog: [],
   logs: [],
   reports: [],
+  showArchivedLogs: false,
+  showArchivedReports: false,
+  activeStudio: null,
   settings: null,
   ipmiStatus: null,
   templatesInfo: null,
@@ -76,6 +84,7 @@ const state = {
   inspectDeviceIds: new Set(),
   selectedLogEntries: new Set(),
   selectedReportBatches: new Set(),
+  expandedLogRuns: new Set(),
   deviceFilter: { q: "", type: "", vendor: "" },
   toolFilter: { q: "", type: "", protocol: "" },
   activeInspectJob: null,
@@ -332,9 +341,10 @@ async function loadBootstrap() {
     api("/api/templates/info"),
     api("/api/tools/redfish-catalog").catch(() => ({ commands: [] })),
   ]);
-  state.version = setData.version || "0.3.0";
+  state.version = setData.version || "0.4.0";
   state.author = setData.author || "lxlwork1028";
   state.copyright = setData.copyright || "© 2026 lxlwork1028. All Rights Reserved.";
+  if (setData.brand && typeof applyBrandUI === "function") applyBrandUI(setData.brand);
   state.keySource = setData.key_source || null;
   state.settings = setData.settings;
   state.ipmiStatus = setData.ipmi_status;
@@ -429,8 +439,8 @@ async function loadCustomerData(name) {
   }
   const [devData, logData, repData] = await Promise.all([
     api(`/api/customers/${enc(name)}/devices`),
-    api(`/api/customers/${enc(name)}/logs`),
-    api(`/api/customers/${enc(name)}/reports`),
+    api(`/api/customers/${enc(name)}/logs?include_archived=${state.showArchivedLogs ? "true" : "false"}`),
+    api(`/api/customers/${enc(name)}/reports?include_archived=${state.showArchivedReports ? "true" : "false"}`),
   ]);
   state.devices = devData.devices || [];
   state.logs = logData.runs || [];
@@ -491,12 +501,15 @@ function renderView() {
   const root = document.getElementById("view-root");
   switch (state.view) {
     case "dashboard": renderDashboard(root); break;
+    case "customers": renderCustomers(root); break;
     case "devices": renderDevices(root); break;
     case "inspect": renderInspect(root); break;
     case "tools": renderTools(root); break;
     case "logs": renderLogs(root); break;
     case "diag": renderDiag(root); break;
     case "reports": renderReports(root); break;
+    case "report_studio": renderReportStudio(root); break;
+    case "offline_tools": renderOfflineTools(root); break;
     case "users": renderUsers(root); break;
     case "settings": renderSettings(root); break;
     case "help": renderHelp(root); break;
@@ -506,7 +519,7 @@ function renderView() {
 
 // ---------- View 1: Dashboard ----------
 function renderDashboard(root) {
-  setHeader("总览仪表盘", state.currentCustomer ? `当前客户：data/${state.currentCustomer}/` : "");
+  setHeader("总览仪表盘", "");
   const totalCust = state.customers.length;
   const totalDevsAll = state.customers.reduce((a, c) => a + (c.device_count || 0), 0);
   const typeCounts = { server: 0, storage: 0, switch: 0, virtualization: 0, other: 0 };
@@ -531,12 +544,10 @@ function renderDashboard(root) {
       <div class="kpi-card">
         <div class="kpi-label">预设/自定义指令集</div>
         <div class="kpi-value">${state.tools.length}</div>
-        <div class="kpi-foot">存放于 data/inspect/tools/</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">历史巡检批次 / 报告</div>
         <div class="kpi-value">${state.logs.length} <span class="muted" style="font-size:16px">/ ${state.reports.length}</span></div>
-        <div class="kpi-foot">${state.currentCustomer ? `当前客户「${esc(state.currentCustomer)}」` : "请先创建或选择客户"}</div>
       </div>
     </div>
 
@@ -552,7 +563,7 @@ function renderDashboard(root) {
         <button class="quick-card" id="qa-scan"><strong>网段扫描发现设备</strong><span>自动探测 SSH / Redfish / IPMI 并添加</span></button>
         <button class="quick-card" id="qa-devices"><strong>Excel 批量导入 / 资产导出</strong><span>按客户分类管理 device_list.json</span></button>
         <button class="quick-card" id="qa-inspect"><strong>发起设备批量巡检</strong><span>按厂家与类型匹配指令集并归集日志</span></button>
-        <button class="quick-card" id="qa-reports"><strong>AI 分析并生成 Word 报告</strong><span>结合本地规则与大模型输出专业报告</span></button>
+        <button class="quick-card" id="qa-reports"><strong>分析并排版巡检报告</strong><span>生成 MD 报告后自由排版输出 Word</span></button>
       </div>
     </div>
 
@@ -582,19 +593,18 @@ function renderDashboard(root) {
       <div class="card-header">
         <div>
           <h2 class="card-title">客户分类清单</h2>
-          <p class="card-subtitle">数据按客户独立存放在 <span class="mono">data/&lt;客户名称&gt;/device_list.json</span> 与 <span class="mono">log/&lt;客户名称&gt;/</span></p>
         </div>
         <button class="btn btn-primary btn-sm" id="dash-add-cust">+ 新建客户</button>
       </div>
       ${state.customers.length === 0 ? `
         <div class="empty-state">
           <h3>还没有任何客户</h3>
-          <p>点击「新建客户」创建你的第一个客户机房，或者点击「生成演示客户与模拟日志」快速体验完整巡检与 Word 报告流程。</p>
+          <p>点击「新建客户」创建你的第一个客户机房，或者点击「生成演示客户与模拟日志」快速体验完整巡检与报告排版流程。</p>
         </div>
       ` : `
         <div class="table-wrap">
           <table>
-            <thead><tr><th>客户名称</th><th>联系人 / 机房位置</th><th>设备数 (服/存/交)</th><th>巡检批次</th><th>Word 报告</th><th>操作</th></tr></thead>
+            <thead><tr><th>客户名称</th><th>联系人 / 机房位置</th><th>设备数 (服/存/交)</th><th>巡检批次</th><th>巡检报告</th><th>操作</th></tr></thead>
             <tbody>
               ${state.customers.map(c => `
                 <tr>
@@ -605,7 +615,7 @@ function renderDashboard(root) {
                   <td class="mono">${c.report_count || 0}</td>
                   <td>
                     <button class="btn btn-sm" data-pick-cust="${esc(c.name)}">进入</button>
-                    <button class="btn btn-sm btn-teal" data-export-kit="${esc(c.name)}" data-export-cnt="${c.device_count || 0}">导出离线包</button>
+                    <button class="btn btn-sm btn-teal" data-backup-cust="${esc(c.name)}">备份导出</button>
                     <button class="btn btn-sm" data-edit-cust="${esc(c.name)}">编辑</button>
                   </td>
                 </tr>`).join("")}
@@ -650,8 +660,10 @@ function renderDashboard(root) {
       if (c) openCustomerModal(c);
     };
   });
-  root.querySelectorAll("[data-export-kit]").forEach(b => {
-    b.onclick = () => openPortableExportModal(b.dataset.exportKit, Number(b.dataset.exportCnt || 0));
+  root.querySelectorAll("[data-backup-cust]").forEach(b => {
+    b.onclick = () => downloadFile(`/api/customers/${enc(b.dataset.backupCust)}/export-all`)
+      .then(() => toast(`已开始下载「${b.dataset.backupCust}」全量数据备份`))
+      .catch(err => toast(err.message, "err"));
   });
 }
 
@@ -690,7 +702,6 @@ function renderDevices(root) {
           <input type="file" id="dev-import-file" accept=".xlsx" style="display:none" />
           <button class="btn" id="dev-tpl-dl">下载导入模版</button>
           <button class="btn" id="dev-export-btn">导出设备清单</button>
-          <button class="btn btn-teal" id="dev-export-kit" title="导出 Linux/Windows 通用单客户离线巡检 tar 包">导出离线巡检包</button>
         </div>
         <div class="toolbar-group">
           <button class="btn btn-teal" id="dev-check-btn">验证通讯</button>
@@ -874,7 +885,6 @@ function renderDevices(root) {
     e.target.value = "";
   };
   document.getElementById("dev-export-btn").onclick = () => openExportModal("devices");
-  document.getElementById("dev-export-kit").onclick = () => openPortableExportModal(state.currentCustomer, state.devices.length);
   document.getElementById("dev-asset-export").onclick = () => openExportModal("assets");
   document.getElementById("dev-sel-all").onclick = () => {
     filteredDevices().forEach(d => state.selectedDeviceIds.add(d.id));
@@ -1040,7 +1050,6 @@ function renderInspect(root) {
           <p class="card-subtitle">默认优先级：<strong>服务器优先 Redfish</strong>，<strong>存储与光/网络交换机优先 SSH</strong>；结果归集到 <span class="mono">log/${esc(state.currentCustomer)}/日期/时间/</span></p>
         </div>
         <div class="toolbar-group">
-          <button class="btn btn-teal" id="ins-offline-btn" ${state.inspectDeviceIds.size ? "" : "disabled"} title="导出选中设备的 IP/协议/明文账号 JSON、指令集及纯 Shell/PowerShell curl 脚本">离线巡检 (${state.inspectDeviceIds.size} 台)</button>
           <button class="btn btn-primary" id="ins-start-btn" ${state.inspectDeviceIds.size ? "" : "disabled"}>▶ 开始巡检 (${state.inspectDeviceIds.size} 台)</button>
         </div>
       </div>
@@ -1064,7 +1073,7 @@ function renderInspect(root) {
         </div>
         <div class="field">
           <label>巡检后自动分析报告</label>
-          <label style="padding-top:6px"><input type="checkbox" id="ins-auto-report" checked /> 完成后自动生成 Word 巡检报告</label>
+          <label style="padding-top:6px"><input type="checkbox" id="ins-auto-report" checked /> 完成后自动生成 MD 报告</label>
         </div>
       </div>
 
@@ -1129,25 +1138,10 @@ function renderInspect(root) {
       else state.inspectDeviceIds.delete(chk.dataset.id);
       const cnt = state.inspectDeviceIds.size;
       const startBtn = document.getElementById("ins-start-btn");
-      const offBtn = document.getElementById("ins-offline-btn");
       startBtn.textContent = `▶ 开始巡检 (${cnt} 台)`;
       startBtn.disabled = !cnt;
-      if (offBtn) {
-        offBtn.textContent = `离线巡检 (${cnt} 台)`;
-        offBtn.disabled = !cnt;
-      }
     };
   });
-  document.getElementById("ins-offline-btn").onclick = () => {
-    const protos = [...root.querySelectorAll(".ins-proto:checked")].map(x => x.value);
-    if (!protos.length) return toast("请至少选择一个执行协议", "warn");
-    if (!state.inspectDeviceIds.size) return toast("请先勾选要巡检的设备", "warn");
-    const toolOverrides = {};
-    root.querySelectorAll(".ins-tool-sel").forEach(sel => {
-      if (sel.value) toolOverrides[sel.dataset.id] = [sel.value];
-    });
-    openInspectOfflineModal([...state.inspectDeviceIds], protos, toolOverrides);
-  };
   document.getElementById("ins-start-btn").onclick = async () => {
     const protos = [...root.querySelectorAll(".ins-proto:checked")].map(x => x.value);
     if (!protos.length) return toast("请至少选择一个执行协议", "warn");
@@ -1273,6 +1267,7 @@ function renderTools(root) {
           </select>
         </div>
         <div class="toolbar-group">
+          <button class="btn btn-teal" id="tool-api-ref">Redfish / 存储 API 参考手册</button>
           <button class="btn btn-primary" id="tool-new">+ 新建自定义指令集</button>
           <button class="btn" id="tool-reset">恢复默认预设</button>
         </div>
@@ -1376,6 +1371,7 @@ function renderTools(root) {
   toolQ.oninput = (e) => { if (!toolComposing) { state.toolFilter.q = e.target.value; renderToolCards(); } };
   document.getElementById("tool-type").onchange = (e) => { state.toolFilter.type = e.target.value; renderToolCards(); };
   document.getElementById("tool-proto").onchange = (e) => { state.toolFilter.protocol = e.target.value; renderToolCards(); };
+  document.getElementById("tool-api-ref").onclick = () => openApiReferenceModal();
   document.getElementById("tool-new").onclick = () => openToolEditor(null);
   document.getElementById("tool-reset").onclick = async () => {
     const ok = await confirmDialog({ title: "恢复默认预设指令集", message: "将恢复所有内置预设指令集（自定义指令集不受影响），是否继续？", confirmText: "确认恢复", danger: false });
@@ -1403,9 +1399,12 @@ function renderLogs(root) {
       <div class="toolbar">
         <div>
           <h2 class="card-title">巡检原始结果归集</h2>
-          <p class="card-subtitle">勾选批次或具体设备日志后，可一键打包导出为 ZIP 文件</p>
+          <p class="card-subtitle">点击批次展开查看原始文件；支持导入单文件工具产出的结果 JSON 压缩包 (.zip)</p>
         </div>
         <div class="toolbar-group">
+          <button class="btn btn-teal btn-sm" id="log-import-go-zip">导入单文件工具结果 (.zip)</button>
+          <label style="font-size:12.5px"><input type="checkbox" id="log-show-arch" ${state.showArchivedLogs ? "checked" : ""} /> 显示已归档 (&gt;30天)</label>
+          <button class="btn btn-sm" id="log-archive-btn">归档&gt;30天日志</button>
           <button class="btn" id="log-sel-all-runs">全选批次</button>
           <button class="btn" id="log-clear-sel">清空选择</button>
           <button class="btn btn-primary" id="log-export-zip" ${state.selectedLogEntries.size ? "" : "disabled"}>打包导出 ZIP (${state.selectedLogEntries.size})</button>
@@ -1414,28 +1413,32 @@ function renderLogs(root) {
       </div>
     </div>
 
-    ${state.logs.length === 0 ? `<div class="card empty-state"><h3>暂无巡检日志</h3><p>执行一次设备巡检（或在总览生成演示数据）后，原始结果会按「日期/时间」目录存放在此处。</p></div>` :
+    ${state.logs.length === 0 ? `<div class="card empty-state"><h3>暂无巡检日志</h3><p>执行一次设备巡检，或点击右上角「导入单文件工具结果 (.zip)」导入离线收集的 JSON 结果包。</p></div>` :
       state.logs.map(run => {
         const runChecked = state.selectedLogEntries.has(run.rel_path);
+        const isExpanded = state.expandedLogRuns.has(run.rel_path);
+        const fileCount = (run.files || []).length;
         return `
           <div class="run-card">
             <div class="run-card-head">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                 <input type="checkbox" class="log-run-chk" data-path="${esc(run.rel_path)}" ${runChecked ? "checked" : ""} />
-                <strong class="mono">${esc(run.date_str)} ${esc(run.time_str.replace(/-/g, ":"))}</strong>
+                <button type="button" class="btn btn-sm btn-ghost log-expand-btn" data-exp="${esc(run.rel_path)}" style="padding:2px 8px;font-size:12px">${isExpanded ? "▾ 收起" : "▸ 展开"} (${fileCount})</button>
+                <strong class="mono log-expand-btn" data-exp="${esc(run.rel_path)}" style="cursor:pointer">${esc(run.date_str)} ${esc(run.time_str.replace(/-/g, ":"))}</strong>
+                ${run.source === "go_tool_import" ? `<span class="badge badge-info">单文件导入</span>` : ""}
+                ${run.archived ? `<span class="badge badge-unknown">已归档</span>` : ""}
                 <span class="badge badge-info">共 ${run.total} 台</span>
                 <span class="badge badge-success">成功 ${run.succeeded}</span>
                 ${run.partial ? `<span class="badge badge-warning">部分 ${run.partial}</span>` : ""}
                 ${run.failed ? `<span class="badge badge-failed">失败 ${run.failed}</span>` : ""}
-                <span class="muted mono" style="font-size:11.5px">${esc(run.log_dir)}</span>
               </div>
               <div class="toolbar-group">
-                <button class="btn btn-sm btn-teal" data-analyze-date="${esc(run.date_str)}" data-analyze-time="${esc(run.time_str)}">分析并生成 Word 报告</button>
+                <button class="btn btn-sm btn-teal" data-analyze-date="${esc(run.date_str)}" data-analyze-time="${esc(run.time_str)}">生成 MD 报告</button>
                 <button class="btn btn-sm" data-zip-single="${esc(run.rel_path)}">导出本批 ZIP</button>
                 <button class="btn btn-sm btn-danger" data-del-log-entry="${esc(run.rel_path)}" data-del-log-label="批次 ${esc(run.date_str)} ${esc(run.time_str.replace(/-/g, ':'))}">删除本批</button>
               </div>
             </div>
-            <div class="run-files">
+            ${isExpanded ? `<div class="run-files">
               ${(run.files || []).map(f => `
                 <div class="run-file-row">
                   <div style="display:flex;align-items:center;gap:8px;min-width:0">
@@ -1448,11 +1451,42 @@ function renderLogs(root) {
                     <button class="btn btn-sm btn-danger" data-del-log-entry="${esc(f.rel_path)}" data-del-log-label="文件 ${esc(f.name)}">删</button>
                   </div>
                 </div>`).join("")}
-            </div>
+            </div>` : ""}
           </div>`;
       }).join("")}
   `;
 
+  const impGoBtn = document.getElementById("log-import-go-zip");
+  if (impGoBtn) impGoBtn.onclick = () => openGoResultImportModal();
+  root.querySelectorAll(".log-expand-btn").forEach(el => {
+    el.onclick = () => {
+      const rp = el.dataset.exp;
+      if (state.expandedLogRuns.has(rp)) state.expandedLogRuns.delete(rp);
+      else state.expandedLogRuns.add(rp);
+      renderLogs(root);
+    };
+  });
+
+  const logShowArch = document.getElementById("log-show-arch");
+  if (logShowArch) {
+    logShowArch.onchange = async () => {
+      state.showArchivedLogs = logShowArch.checked;
+      await loadCustomerData(state.currentCustomer);
+      renderLogs(root);
+    };
+  }
+  const logArchBtn = document.getElementById("log-archive-btn");
+  if (logArchBtn) {
+    logArchBtn.onclick = async () => {
+      try {
+        const res = await api(`/api/customers/${enc(state.currentCustomer)}/archive`, { method: "POST", json: { days: 30 } });
+        toast(`归档完成：日志批次 ${res.archived_runs} 个、报告 ${res.archived_reports} 份`);
+        await loadCustomersOnly();
+        await loadCustomerData(state.currentCustomer);
+        renderLogs(root);
+      } catch (err) { toast(err.message, "err"); }
+    };
+  }
   document.getElementById("log-sel-all-runs").onclick = () => {
     state.logs.forEach(r => state.selectedLogEntries.add(r.rel_path));
     renderLogs(root);
@@ -1749,7 +1783,6 @@ function renderDiag(root) {
     <div class="card">
       <div class="tabs">
         <button class="tab-btn ${state.diagTab === "import" ? "active" : ""}" data-dtab="import">离线诊断包导入分析</button>
-        <button class="tab-btn ${state.diagTab === "portable" ? "active" : ""}" data-dtab="portable">离线巡检包导出 (Linux/Win)</button>
         <button class="tab-btn ${state.diagTab === "oob" ? "active" : ""}" data-dtab="oob">服务器带外包抓取 (.sds)</button>
         <button class="tab-btn ${state.diagTab === "switch" ? "active" : ""}" data-dtab="switch">交换机 Support 日志抓取</button>
       </div>
@@ -1786,56 +1819,13 @@ function renderDiag(root) {
         </div>
 
         <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:18px;flex-wrap:wrap;align-items:center">
-          <label><input type="checkbox" id="diag-auto-report" checked /> 解析完成后自动生成 Word 巡检报告</label>
+          <label><input type="checkbox" id="diag-auto-report" checked /> 解析完成后自动生成 MD 报告</label>
           <label><input type="checkbox" id="diag-use-ai" ${aiEnabled ? "checked" : ""} /> 启用 AI 辅助润色（未启用时使用本地规则整理）</label>
           <label style="display:inline-flex;align-items:center;gap:6px">巡检人 <input type="text" id="diag-inspector" value="${esc((state.settings && state.settings.default_inspector_name) || "运维工程师")}" style="width:130px" /></label>
         </div>
 
         ${state.lastImportResult ? renderDiagImportResult(state.lastImportResult) : ""}
         ${renderDiagHistoryTable(["offline_diag_import"], "已导入的诊断批次")}
-      ` : ""}
-
-      ${state.diagTab === "portable" ? `
-        <p class="card-subtitle" style="margin-bottom:14px">
-          适用于本机不方便直连客户内网的场景：导出包含当前客户 <strong>device_list.xlsx</strong>、全部 <strong>巡检指令集</strong> 与零依赖 <strong>Linux/Windows 执行器</strong> 的单客户离线包；在客户跳板机解压运行后自动打包回传 <code>.tar.gz</code>，切回「离线诊断包导入分析」即可一键生成 Word 报告。
-        </p>
-        <div class="form-grid-3" style="margin-bottom:14px">
-          <div class="field">
-            <label>打包格式</label>
-            <select id="pk-fmt">
-              <option value="tar.gz" selected>.tar.gz（推荐，Linux / Win 通用）</option>
-              <option value="zip">.zip（方便 Windows 双击解压）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>默认并发线程数</label>
-            <input type="number" id="pk-conc" min="1" max="20" value="${(state.settings && state.settings.default_concurrency) || 5}" />
-          </div>
-          <div class="field">
-            <label>默认单指令超时 (秒)</label>
-            <input type="number" id="pk-timeout" min="5" max="180" value="${(state.settings && state.settings.default_timeout) || 25}" />
-          </div>
-          <div class="field span-3">
-            <label><input type="checkbox" id="pk-pwd" /> 在包内 device_list.xlsx 中包含已保存的设备密码（默认不导出，建议在客户现场填写；导出的回传日志包永远自动脱敏且不含 Excel）</label>
-          </div>
-          <div class="field span-3">
-            <label><input type="checkbox" id="pk-rt" checked /> 内嵌离线 Python 3.12 + IPMI(pyghmi/ipmitool RPM) & Paramiko SSH 组件（约 68 MB，无外网/无 Python 环境开箱即用）</label>
-          </div>
-        </div>
-        <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px">
-          <button class="btn btn-primary" id="pk-export-btn">导出「${esc(state.currentCustomer)}」离线巡检包 (${state.devices.length} 台设备)</button>
-        </div>
-        <div style="padding:14px 16px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);font-size:13px;line-height:1.7">
-          <strong>客户现场使用步骤（已内嵌 Python 3.12、pyghmi IPMI、paramiko SSH 与 ipmitool 离线 RPM）：</strong>
-          <div class="mono" style="margin-top:6px;padding:10px 12px;border-radius:6px;background:var(--surface);border:1px solid var(--border)">
-            tar -xzf ${esc(state.currentCustomer)}_离线巡检包_*.tar.gz<br/>
-            cd ${esc(state.currentCustomer)}_离线巡检包<br/>
-            ./run_linux.sh --check &nbsp;&nbsp;&nbsp;&nbsp;# 环境检测（可选）<br/>
-            ./run_linux.sh --dry-run &nbsp;&nbsp;# 校验 Excel 与协议匹配（可选）<br/>
-            ./run_linux.sh &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# 执行巡检并输出 output/*_巡检日志_*.tar.gz
-          </div>
-          <div class="muted" style="margin-top:8px;font-size:12.2px">Windows 跳板机解压后双击 <code>run_windows.bat</code> 即可运行（已自动加载内嵌 <code>paramiko</code> 与 <code>pyghmi</code> 组件）。</div>
-        </div>
       ` : ""}
 
       ${state.diagTab === "oob" ? `
@@ -1854,7 +1844,7 @@ function renderDiag(root) {
         </div>
         <div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:12px">
           <label><input type="checkbox" id="oob-fallback" checked /> 未能下载诊断包时同步采集明文快照</label>
-          <label><input type="checkbox" id="oob-auto-rep" checked /> 完成后自动生成 Word 报告</label>
+          <label><input type="checkbox" id="oob-auto-rep" checked /> 完成后自动生成 MD 报告</label>
           <button class="btn btn-primary" id="oob-start-btn" style="margin-left:auto">开始抓取带外诊断包</button>
         </div>
         <div class="table-wrap">
@@ -1884,7 +1874,7 @@ function renderDiag(root) {
         <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
           <label><input type="checkbox" id="sw-logfiles" checked /> H3C 交换机同步执行 logfile / diagnostic-logfile save</label>
           <label>超时(秒) <input type="number" id="sw-timeout" min="15" max="900" value="180" style="width:85px" /></label>
-          <label><input type="checkbox" id="sw-auto-rep" checked /> 完成后自动生成 Word 报告</label>
+          <label><input type="checkbox" id="sw-auto-rep" checked /> 完成后自动生成 MD 报告</label>
           <button class="btn btn-primary" id="sw-start-btn" style="margin-left:auto">开始抓取交换机 Support 日志</button>
         </div>
         <div class="table-wrap">
@@ -1947,7 +1937,7 @@ function renderDiag(root) {
       try {
         const res = await api("/api/diag/import-upload", { method: "POST", body: fd });
         state.lastImportResult = res;
-        toast(`解析完成：共 ${res.parsed_count} 台设备/集群` + (res.report ? "，已生成 Word 报告" : ""));
+        toast(`解析完成：共 ${res.parsed_count} 台设备/集群` + (res.report ? "，已生成 MD 报告" : ""));
         await loadCustomersOnly();
         await loadCustomerData(state.currentCustomer);
         renderDiag(root);
@@ -1992,7 +1982,7 @@ function renderDiag(root) {
           },
         });
         state.lastImportResult = res;
-        toast(`本地导入解析完成：共 ${res.parsed_count} 份` + (res.report ? "，已生成 Word 报告" : ""));
+        toast(`本地导入解析完成：共 ${res.parsed_count} 份` + (res.report ? "，已生成 MD 报告" : ""));
         await loadCustomersOnly();
         await loadCustomerData(state.currentCustomer);
         renderDiag(root);
@@ -2003,37 +1993,13 @@ function renderDiag(root) {
       }
     };
 
-    root.querySelectorAll("[data-dl-diag-rep]").forEach(b => {
-      b.onclick = () => downloadFile(`/api/customers/${enc(state.currentCustomer)}/reports/download?path=${enc(b.dataset.dlDiagRep)}`).catch(e => toast(e.message, "err"));
+    root.querySelectorAll("[data-open-diag-studio]").forEach(b => {
+      b.onclick = () => openReportStudio(b.dataset.openDiagStudio);
     });
     const goRep = document.getElementById("diag-go-rep");
     if (goRep) goRep.onclick = () => switchView("reports");
     const goLog = document.getElementById("diag-go-log");
     if (goLog) goLog.onclick = () => switchView("logs");
-  }
-
-  if (state.diagTab === "portable") {
-    document.getElementById("pk-export-btn").onclick = async (e) => {
-      e.target.disabled = true;
-      try {
-        await downloadFile("/api/diag/export-portable-kit", {
-          method: "POST",
-          json: {
-            customer_name: state.currentCustomer,
-            include_passwords: document.getElementById("pk-pwd").checked,
-            include_python_runtime: document.getElementById("pk-rt").checked,
-            archive_format: document.getElementById("pk-fmt").value,
-            concurrency: Number(document.getElementById("pk-conc").value || 5),
-            timeout: Number(document.getElementById("pk-timeout").value || 25),
-          },
-        });
-        toast("离线巡检包已开始下载");
-      } catch (err) {
-        toast(err.message, "err");
-      } finally {
-        e.target.disabled = false;
-      }
-    };
   }
 
   if (state.diagTab === "oob") {
@@ -2167,7 +2133,7 @@ function renderDiagImportResult(res) {
         </div>
         <div class="toolbar-group">
           <button class="btn btn-sm" id="diag-go-log">查看归集日志</button>
-          ${rep && rep.docx_file ? `<button class="btn btn-sm btn-primary" data-dl-diag-rep="${esc(rep.docx_file)}">下载 Word 报告</button>` : ""}
+          ${rep && rep.json_file ? `<button class="btn btn-sm btn-primary" data-open-diag-studio="${esc(rep.json_file)}">进入 MD 排版</button>` : ""}
           <button class="btn btn-sm" id="diag-go-rep">报告列表</button>
           ${relPath ? `<button class="btn btn-sm btn-danger" id="diag-del-last" data-rel="${esc(relPath)}">删除本批</button>` : ""}
         </div>
@@ -2239,7 +2205,7 @@ function pollDiagJob(jobId, kind) {
   }, 1500);
 }
 
-function openPolishModal(title, relPath) {
+function openPolishModal(title, relPath, onDone = null) {
   const ai = (state.settings && state.settings.ai) || {};
   const aiReady = !!ai.enabled;
   openModal(
@@ -2248,7 +2214,7 @@ function openPolishModal(title, relPath) {
       <div class="field span-2">
         <div style="padding:9px 12px;border-radius:7px;border:1px solid var(--border);background:var(--surface-2);font-size:12.5px;line-height:1.5">
           ${aiReady
-            ? `当前模型：<strong>${esc(ai.model || "-")}</strong>。润色仅优化总结与处理建议措辞，<strong>严禁篡改实测指标或把严重故障降级为正常</strong>，完成后自动重写 .json / .md / .docx。`
+            ? `当前模型：<strong>${esc(ai.model || "-")}</strong>。润色仅优化总结与处理建议措辞，<strong>严禁篡改实测指标或把严重故障降级为正常</strong>，完成后自动重写 .json / .md（已输出过的 .docx 会同步刷新）。`
             : `<span style="color:var(--warning)"><strong>提示：</strong>AI 大模型尚未启用，请先前往「系统与模版设置」开启 AI 并配置 API Key 后再执行润色。</span>`}
         </div>
       </div>
@@ -2275,9 +2241,10 @@ function openPolishModal(title, relPath) {
               },
             });
             closeModal();
-            toast(`AI 润色完成（${res.report.ai_model_info || "已更新 Word 与 Markdown"}）`);
+            toast(`AI 润色完成（${res.report.ai_model_info || "已更新 Markdown 报告"}）`);
             await loadCustomerData(state.currentCustomer);
-            renderReports(document.getElementById("view-root"));
+            if (onDone) onDone();
+            else renderReports(document.getElementById("view-root"));
           } catch (err) {
             toast(err.message, "err");
             btn.disabled = false;
@@ -2311,6 +2278,16 @@ function openMarkdownPreview(title, relPath) {
     });
 }
 
+function _calcSelectedBatchSpanDays() {
+  const dates = [...state.selectedReportBatches]
+    .map(k => k.split("|")[0])
+    .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .map(d => new Date(`${d}T00:00:00`).getTime())
+    .filter(t => !Number.isNaN(t));
+  if (dates.length < 2) return 0;
+  return Math.round((Math.max(...dates) - Math.min(...dates)) / 86400000);
+}
+
 function renderReports(root) {
   if (!state.currentCustomer) {
     setHeader("巡检报告", "");
@@ -2319,26 +2296,33 @@ function renderReports(root) {
   }
   setHeader("巡检报告", `data/${state.currentCustomer}/report/<日期>/`);
 
-  const batchKeys = state.logs.map(r => `${r.date_str}|${r.time_str}`);
+  const activeLogs = state.logs.filter(r => !r.archived);
+  const batchKeys = activeLogs.map(r => `${r.date_str}|${r.time_str}`);
   for (const k of [...state.selectedReportBatches]) {
     if (!batchKeys.includes(k)) state.selectedReportBatches.delete(k);
   }
   const selCount = state.selectedReportBatches.size;
+  const spanDays = _calcSelectedBatchSpanDays();
+  const spanExceeded = selCount > 1 && spanDays > 15;
 
   root.innerHTML = `
     <div class="card">
       <div class="toolbar">
         <div>
-          <h2 class="card-title">生成巡检报告（支持多批次合并）</h2>
-          <p class="card-subtitle">勾选 1 批生成单次报告；勾选 2 批及以上将自动合并去重（重复设备取最新结果），同步输出 Word (.docx) 与 Markdown (.md)</p>
+          <h2 class="card-title">生成巡检报告（支持多批次合并 · 相差 ≤ 15 天）</h2>
+          <p class="card-subtitle">勾选 1 批生成单次报告；勾选 2 批及以上将自动合并去重（日期跨度不得超过 15 天，重复设备取最新结果）。Word 仅作为最终输出，请通过「MD 排版」自定义板块与忽略项。</p>
         </div>
         <div class="toolbar-group">
-          <button class="btn btn-teal" id="rep-manual-tpl-btn" title="按规范样式导出包含全部设备的 Word 手工巡检模版（默认全部正常）">手工巡检模版 (.docx)</button>
-          <button class="btn btn-primary" id="rep-new-btn" ${state.logs.length ? "" : "disabled"}>${selCount > 1 ? `合并生成报告 (${selCount} 批)` : (selCount === 1 ? "生成所选批次报告" : "选择批次生成报告")}</button>
+          <label style="font-size:12.5px"><input type="checkbox" id="rep-show-arch" ${state.showArchivedReports ? "checked" : ""} /> 显示已归档 (&gt;30天)</label>
+          <button class="btn btn-sm" id="rep-archive-btn">归档&gt;30天记录</button>
+          <button class="btn btn-teal" id="rep-manual-tpl-btn" title="生成一份全健康的 MD 报告模版并直接进入排版工作台，微调后输出 Word">生成健康 MD 模版并排版</button>
+          <button class="btn btn-primary" id="rep-new-btn" ${activeLogs.length && !spanExceeded ? "" : "disabled"}>${selCount > 1 ? `合并生成报告 (${selCount} 批)` : (selCount === 1 ? "生成所选批次报告" : "选择批次生成报告")}</button>
         </div>
       </div>
 
-      ${state.logs.length ? `
+      ${spanExceeded ? `<div class="span-warn-box">所选巡检批次的日期跨度为 <strong>${spanDays} 天</strong>，超过了多批次合并允许的最大上限（<strong>15 天</strong>）。请取消部分较早/较晚的批次后再生成。</div>` : ""}
+
+      ${activeLogs.length ? `
       <div style="margin-top:12px">
         <div class="toolbar" style="margin-bottom:8px">
           <div class="toolbar-group">
@@ -2346,7 +2330,7 @@ function renderReports(root) {
             <button class="btn btn-sm" id="rep-batch-inv">反选</button>
             <button class="btn btn-sm" id="rep-batch-clr">清空</button>
           </div>
-          <span class="muted" style="font-size:12px">已选 ${selCount} / ${state.logs.length} 个批次</span>
+          <span class="muted" style="font-size:12px">已选 ${selCount} / ${activeLogs.length} 个活跃批次${selCount > 1 ? `（跨度 ${spanDays} 天）` : ""}</span>
         </div>
         <div class="table-wrap" style="max-height:220px;overflow-y:auto">
           <table>
@@ -2361,7 +2345,7 @@ function renderReports(root) {
               </tr>
             </thead>
             <tbody>
-              ${state.logs.map(r => {
+              ${activeLogs.map(r => {
                 const key = `${r.date_str}|${r.time_str}`;
                 return `
                   <tr>
@@ -2379,7 +2363,7 @@ function renderReports(root) {
       </div>` : ""}
     </div>
 
-    ${state.reports.length === 0 ? `<div class="card empty-state"><h3>暂无已生成的巡检报告</h3><p>勾选上方巡检批次即可生成 Word 与 Markdown 报告。</p></div>` :
+    ${state.reports.length === 0 ? `<div class="card empty-state"><h3>暂无巡检报告</h3><p>勾选上方巡检批次生成报告，或点击「生成健康 MD 模版并排版」快速创建。</p></div>` :
       state.reports.map(r => {
         const st = r.stats || {};
         const overallCls = st.critical > 0 ? "badge-critical" : (st.warning > 0 ? "badge-warning" : "badge-healthy");
@@ -2388,7 +2372,7 @@ function renderReports(root) {
           <div class="card">
             <div class="card-header">
               <div>
-                <h3 class="card-title">${esc(r.title)}</h3>
+                <h3 class="card-title">${esc(r.title)} ${r.archived ? `<span class="badge badge-unknown">已归档</span>` : ""} ${r.source === "manual_template" ? `<span class="badge badge-info">健康模版</span>` : ""}</h3>
                 <div class="muted mono" style="font-size:11.5px;margin-top:3px">${esc(r.report_dir)} · ${esc(r.generated_at)}${merged.length > 1 ? ` · 合并 ${merged.length} 批` : ""}</div>
               </div>
               <div class="toolbar-group">
@@ -2401,20 +2385,42 @@ function renderReports(root) {
               <span class="badge badge-warning">告警 ${st.warning || 0}</span>
               <span class="badge badge-critical">严重 ${st.critical || 0}</span>
               ${st.unknown ? `<span class="badge badge-unknown">采集失败 ${st.unknown}</span>` : ""}
+              ${st.ignored_issues ? `<span class="badge badge-proto">已忽略/误报 ${st.ignored_issues}</span>` : ""}
             </div>
             <p style="margin:0 0 12px;line-height:1.6">${esc(r.executive_summary)}</p>
             <div class="toolbar-group">
-              ${r.docx_file ? `<button class="btn btn-primary btn-sm" data-dl-rep="${esc(r.docx_file)}">下载 Word (.docx)</button>` : ""}
-              ${r.md_file ? `<button class="btn btn-teal btn-sm" data-preview-md="${esc(r.md_file)}" data-preview-title="${esc(r.title)}">预览 Markdown</button>` : ""}
-              ${r.md_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.md_file)}">导出 Markdown (.md)</button>` : ""}
-              ${r.json_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.json_file)}">下载 JSON</button>` : ""}
-              ${r.json_file ? `<button class="btn btn-sm btn-polish" data-polish-rep="${esc(r.json_file)}" data-polish-title="${esc(r.title)}" title="调用已配置的 AI 大模型润色总结与建议，并同步重写 Word 与 Markdown">${r.ai_polished ? "再次 AI 润色" : "AI 润色"}</button>` : ""}
+              ${r.json_file ? `<button class="btn btn-primary btn-sm" data-open-studio="${esc(r.json_file)}">MD 排版 / 输出 Word</button>` : ""}
+              ${r.docx_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.docx_file)}">输出 Word (.docx)</button>` : ""}
+              ${r.md_file ? `<button class="btn btn-teal btn-sm" data-preview-md="${esc(r.md_file)}" data-preview-title="${esc(r.title)}">预览 MD</button>` : ""}
+              ${r.md_file ? `<button class="btn btn-sm" data-dl-rep="${esc(r.md_file)}">下载 MD</button>` : ""}
+              ${r.json_file ? `<button class="btn btn-sm btn-polish" data-polish-rep="${esc(r.json_file)}" data-polish-title="${esc(r.title)}">${r.ai_polished ? "再次 AI 润色" : "AI 润色"}</button>` : ""}
               ${r.ai_polished ? `<span class="badge badge-info" title="${esc(r.polished_at || "")}">已润色</span>` : ""}
               <button class="btn btn-danger btn-sm" data-del-rep="${esc(r.json_file || r.docx_file || r.md_file)}" data-del-rep-title="${esc(r.title)}" style="margin-left:auto">删除报告</button>
             </div>
           </div>`;
       }).join("")}
   `;
+
+  const repShowArch = document.getElementById("rep-show-arch");
+  if (repShowArch) {
+    repShowArch.onchange = async () => {
+      state.showArchivedReports = repShowArch.checked;
+      await loadCustomerData(state.currentCustomer);
+      renderReports(root);
+    };
+  }
+  const repArchBtn = document.getElementById("rep-archive-btn");
+  if (repArchBtn) {
+    repArchBtn.onclick = async () => {
+      try {
+        const res = await api(`/api/customers/${enc(state.currentCustomer)}/archive`, { method: "POST", json: { days: 30 } });
+        toast(`归档完成：日志批次 ${res.archived_runs} 个、报告 ${res.archived_reports} 份`);
+        await loadCustomersOnly();
+        await loadCustomerData(state.currentCustomer);
+        renderReports(root);
+      } catch (err) { toast(err.message, "err"); }
+    };
+  }
 
   root.querySelectorAll(".rep-batch-chk").forEach(chk => {
     chk.onchange = () => {
@@ -2439,28 +2445,39 @@ function renderReports(root) {
   document.getElementById("rep-manual-tpl-btn").onclick = async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
-    btn.textContent = "正在生成 Word...";
+    btn.textContent = "正在生成模版...";
     try {
-      await downloadFile(`/api/customers/${enc(state.currentCustomer)}/reports/manual-template`, {
+      const res = await api(`/api/customers/${enc(state.currentCustomer)}/reports/manual-template`, {
         method: "POST",
+        json: {},
       });
-      toast(`已生成「${state.currentCustomer}」巡检报告手工模版 (.docx)`);
+      toast(`已生成健康巡检 MD 模版，正在打开排版工作台`);
+      await loadCustomersOnly();
+      await loadCustomerData(state.currentCustomer);
+      if (res.report && res.report.json_file) {
+        await openReportStudio(res.report.json_file);
+      } else {
+        renderReports(root);
+      }
     } catch (err) {
       toast(err.message, "err");
-    } finally {
       btn.disabled = false;
-      btn.textContent = "手工巡检模版 (.docx)";
+      btn.textContent = "生成健康 MD 模版并排版";
     }
   };
   document.getElementById("rep-new-btn").onclick = () => {
-    if (!state.logs.length) return;
+    if (!activeLogs.length) return;
+    if (spanExceeded) return toast(`多批次日期相差 ${spanDays} 天，不能超过 15 天`, "err");
     const selected = [...state.selectedReportBatches];
     if (selected.length > 0) {
       openAnalyzeModal(null, null, selected);
     } else {
-      openAnalyzeModal(state.logs[0].date_str, state.logs[0].time_str);
+      openAnalyzeModal(activeLogs[0].date_str, activeLogs[0].time_str);
     }
   };
+  root.querySelectorAll("[data-open-studio]").forEach(b => {
+    b.onclick = () => openReportStudio(b.dataset.openStudio);
+  });
   root.querySelectorAll("[data-preview-md]").forEach(b => {
     b.onclick = () => openMarkdownPreview(b.dataset.previewTitle || "", b.dataset.previewMd);
   });
@@ -2600,6 +2617,30 @@ function renderSettings(root) {
         </div>
 
         <div class="card">
+          <div class="card-header"><h2 class="card-title">品牌外观（自定义工具名称与 LOGO）</h2></div>
+          <div class="form-grid">
+            <div class="field"><label>工具名称</label><input type="text" id="set-app-title" value="${esc(s.app_title || "InspectTool")}" placeholder="InspectTool" /></div>
+            <div class="field"><label>副标题</label><input type="text" id="set-app-subtitle" value="${esc(s.app_subtitle || "机房设备巡检平台")}" placeholder="机房设备巡检平台" /></div>
+            <div class="field span-2">
+              <label>平台与报告封面 LOGO（PNG / JPG / WEBP，≤ 2 MB）</label>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+                <div class="brand-logo-preview" id="set-logo-preview">
+                  ${state.brand && state.brand.has_logo && state.brand.logo_url
+                    ? `<img src="${esc(state.brand.logo_url)}" alt="logo" />`
+                    : `<span class="muted" style="font-size:11px">默认图标</span>`}
+                </div>
+                <div class="toolbar-group">
+                  <button type="button" class="btn btn-sm btn-primary" id="set-logo-up">上传新 LOGO</button>
+                  <input type="file" id="set-logo-file" accept=".png,.jpg,.jpeg,.webp" style="display:none" />
+                  <button type="button" class="btn btn-sm" id="set-logo-reset" ${state.brand && state.brand.has_logo ? "" : "disabled"}>恢复默认图标</button>
+                </div>
+              </div>
+              <div class="muted" style="font-size:11.5px;margin-top:4px">修改工具名称/副标题后点击上方「保存所有设置」生效；LOGO 上传后立即生效，同步用于登录页、侧边栏和报告封面。</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
           <div class="card-header"><h2 class="card-title">安全、关于与版本信息</h2></div>
           <div style="font-size:13px;line-height:1.8">
             <div><strong>软件版本：</strong><span class="mono">v${esc(state.version)}</span></div>
@@ -2610,25 +2651,12 @@ function renderSettings(root) {
         </div>
 
         <div class="card">
-          <div class="card-header"><h2 class="card-title">Excel 与 Word 模版管理</h2></div>
-          <div style="display:flex;flex-direction:column;gap:10px;font-size:13px">
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid var(--border);border-radius:7px">
-              <div><strong>设备导入 Excel 模版</strong><div class="muted mono" style="font-size:11.5px">templates/device_import_template.xlsx</div></div>
-              <button class="btn btn-sm" id="tpl-dl-excel">下载</button>
-            </div>
-            <div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid var(--border);border-radius:7px;flex-wrap:wrap;gap:8px">
-              <div><strong>巡检报告 Word 模版</strong><div class="muted mono" style="font-size:11.5px">templates/inspection_report_template.docx</div></div>
-              <div class="toolbar-group">
-                <button class="btn btn-sm" id="tpl-dl-word">下载</button>
-                <button class="btn btn-sm" id="tpl-up-word">上传替换</button>
-                <input type="file" id="tpl-word-file" accept=".docx" style="display:none" />
-                <button class="btn btn-sm" id="tpl-reset-word">恢复默认</button>
-              </div>
-            </div>
-            <div class="muted" style="font-size:12px;line-height:1.55">
-              自定义 Word 模版支持占位符：<span class="mono">{{report_title}} {{customer_name}} {{inspection_date}} {{inspection_time}} {{overall_status}} {{inspector_name}} {{total_devices}} {{healthy_count}} {{warning_count}} {{critical_count}} {{unknown_count}} {{executive_summary}}</span>，以及区块标记 <span class="mono">{{TABLE_DEVICE_LIST}} {{CHARTS_OVERVIEW}} {{TABLE_DEVICE_SUMMARY}} {{TABLE_ANOMALIES}} {{SECTION_RECOMMENDATIONS}} {{SECTION_DEVICE_DETAILS}}</span>。
-            </div>
+          <div class="card-header"><h2 class="card-title">设备导入模版管理</h2></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px;border:1px solid var(--border);border-radius:7px;font-size:13px">
+            <div><strong>设备导入 Excel 模版</strong><div class="muted mono" style="font-size:11.5px">templates/device_import_template.xlsx</div></div>
+            <button class="btn btn-sm" id="tpl-dl-excel">下载</button>
           </div>
+          <div class="muted" style="font-size:12px;margin-top:8px">提示：自 v0.4.0 起不再使用 Word 占位符模版；请在「巡检报告」→「MD 排版 / 输出 Word」中选择排版模版并输出交付版 Word。</div>
         </div>
       </div>
     </div>
@@ -2657,6 +2685,8 @@ function renderSettings(root) {
         system_prompt: document.getElementById("ai-prompt").value,
       },
       ipmitool_path: document.getElementById("set-ipmitool").value.trim(),
+      app_title: (document.getElementById("set-app-title") || {}).value?.trim() || "InspectTool",
+      app_subtitle: (document.getElementById("set-app-subtitle") || {}).value?.trim() || "机房设备巡检平台",
       listen_host: document.getElementById("set-host").value.trim() || "127.0.0.1",
       listen_port: Number(document.getElementById("set-port").value || 8999),
       default_inspector_name: document.getElementById("set-inspector").value.trim() || "运维工程师",
@@ -2668,6 +2698,7 @@ function renderSettings(root) {
     const res = await api("/api/settings", { method: "PUT", json: payload });
     state.settings = res.settings;
     state.ipmiStatus = res.ipmi_status;
+    if (res.brand && typeof applyBrandUI === "function") applyBrandUI(res.brand);
     updateStatusChips();
     toast("设置已保存");
     renderSettings(root);
@@ -2683,25 +2714,28 @@ function renderSettings(root) {
     } catch (err) { toast(err.message, "err"); }
   };
   document.getElementById("tpl-dl-excel").onclick = () => downloadFile("/api/templates/device-excel").catch(e => toast(e.message, "err"));
-  document.getElementById("tpl-dl-word").onclick = () => downloadFile("/api/templates/report-word").catch(e => toast(e.message, "err"));
-  document.getElementById("tpl-up-word").onclick = () => document.getElementById("tpl-word-file").click();
-  document.getElementById("tpl-word-file").onchange = async (e) => {
+  document.getElementById("set-logo-up").onclick = () => document.getElementById("set-logo-file").click();
+  document.getElementById("set-logo-file").onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
     const fd = new FormData();
     fd.append("file", f);
     try {
-      await api("/api/templates/report-word", { method: "POST", body: fd });
-      toast("已上传自定义 Word 报告模版");
+      const res = await api("/api/settings/logo", { method: "POST", body: fd });
+      if (res.brand && typeof applyBrandUI === "function") applyBrandUI(res.brand);
+      toast("自定义 LOGO 已更新");
+      renderSettings(root);
     } catch (err) { toast(err.message, "err"); }
     e.target.value = "";
   };
-  document.getElementById("tpl-reset-word").onclick = async () => {
-    const ok = await confirmDialog({ title: "恢复默认模版", message: "确定重置为系统默认 Word 报告模版？", confirmText: "确认重置", danger: false });
+  document.getElementById("set-logo-reset").onclick = async () => {
+    const ok = await confirmDialog({ title: "恢复默认图标", message: "确定清除自定义 LOGO 并恢复默认图标？", confirmText: "确认恢复", danger: false });
     if (!ok) return;
     try {
-      await api("/api/templates/report-word/reset", { method: "POST" });
-      toast("已恢复默认 Word 报告模版");
+      const res = await api("/api/settings/logo", { method: "DELETE" });
+      if (res.brand && typeof applyBrandUI === "function") applyBrandUI(res.brand);
+      toast("已恢复默认图标");
+      renderSettings(root);
     } catch (err) { toast(err.message, "err"); }
   };
 }
@@ -2713,27 +2747,17 @@ function openCustomerModal(existing = null) {
     isEdit ? `编辑客户：${existing.name}` : "新建客户",
     `<div class="form-grid">
       <div class="field span-2"><label>客户名称*（作为 data/&lt;客户名称&gt; 目录名）</label><input type="text" id="mc-name" value="${esc(existing?.name || "")}" placeholder="如：某三甲医院数据中心" /></div>
+      <div class="field"><label>维保开始日期</label><input type="date" id="mc-mstart" value="${esc(existing?.maintenance_start || "")}" /></div>
+      <div class="field"><label>维保结束日期</label><input type="date" id="mc-mend" value="${esc(existing?.maintenance_end || "")}" /></div>
       <div class="field"><label>联系人</label><input type="text" id="mc-contact" value="${esc(existing?.contact || "")}" /></div>
       <div class="field"><label>机房位置</label><input type="text" id="mc-loc" value="${esc(existing?.location || "")}" /></div>
       <div class="field span-2"><label>备注说明</label><textarea id="mc-desc" rows="2">${esc(existing?.description || "")}</textarea></div>
     </div>`,
     [
       ...(isEdit ? [{
-        label: "删除客户", cls: "btn-danger", onClick: async () => {
-          const ok = await confirmDialog({
-            title: "确认删除客户",
-            message: `确定删除客户「${existing.name}」及其 device_list.json 和报告？删除后不可恢复。`,
-            confirmText: "确认删除",
-          });
-          if (!ok) return;
-          try {
-            await api(`/api/customers/${enc(existing.name)}?delete_logs=false`, { method: "DELETE" });
-            closeModal();
-            toast("客户已删除");
-            await loadCustomersOnly();
-            await loadCustomerData(state.currentCustomer);
-            renderView();
-          } catch (err) { toast(err.message, "err"); }
+        label: "删除客户", cls: "btn-danger", onClick: () => {
+          closeModal();
+          openDeleteCustomerModal(existing);
         }
       }] : []),
       { label: "取消" },
@@ -2744,6 +2768,8 @@ function openCustomerModal(existing = null) {
             description: document.getElementById("mc-desc").value.trim(),
             contact: document.getElementById("mc-contact").value.trim(),
             location: document.getElementById("mc-loc").value.trim(),
+            maintenance_start: document.getElementById("mc-mstart").value.trim(),
+            maintenance_end: document.getElementById("mc-mend").value.trim(),
           };
           try {
             if (isEdit) {
@@ -3056,143 +3082,6 @@ function openScanModal() {
   };
 }
 
-function openInspectOfflineModal(deviceIds, protocols, toolOverrides) {
-  const customerName = state.currentCustomer;
-  if (!customerName) return toast("请先选择客户", "warn");
-  const conc = Number((document.getElementById("ins-conc") || {}).value || (state.settings && state.settings.default_concurrency) || 5);
-  const timeout = Number((document.getElementById("ins-timeout") || {}).value || (state.settings && state.settings.default_timeout) || 25);
-  openModal(
-    `导出离线巡检包 · ${customerName}（${deviceIds.length} 台设备）`,
-    `<div class="form-grid">
-      <div class="field span-2">
-        <div class="muted" style="font-size:12.5px;line-height:1.6">
-          将仅针对已勾选的 <strong>${deviceIds.length} 台设备</strong> 打包：<br/>
-          • <code>devices.json</code>：精简明文 JSON（仅含 IP、协议、用户名密码与匹配指令集 ID）<br/>
-          • <code>tools/*.json</code>：选中设备对应的巡检指令集<br/>
-          • <strong>纯命令行脚本</strong>（无需 Python 环境，直接调用系统 <code>curl</code> / 命令行执行）+ 通用 Python 执行器
-        </div>
-      </div>
-      <div class="field span-2">
-        <label>选择目标跳板机系统*</label>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:4px">
-          <label style="display:flex;gap:8px;align-items:flex-start;padding:12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;background:var(--surface-2)">
-            <input type="radio" name="ioff-plat" value="linux" checked style="margin-top:3px" />
-            <span><strong>Linux（.tar.gz）</strong><br/><span class="muted" style="font-size:11.5px">含 <code>inspect_curl.sh</code>（纯 POSIX sh + curl，免 Python/jq）及 <code>run_linux.sh</code></span></span>
-          </label>
-          <label style="display:flex;gap:8px;align-items:flex-start;padding:12px;border:1px solid var(--border);border-radius:8px;cursor:pointer;background:var(--surface-2)">
-            <input type="radio" name="ioff-plat" value="windows" style="margin-top:3px" />
-            <span><strong>Windows（.zip）</strong><br/><span class="muted" style="font-size:11.5px">含 <code>inspect_curl.ps1</code> / <code>inspect_curl.bat</code>（PowerShell + curl.exe）及 <code>run_windows.bat</code></span></span>
-          </label>
-        </div>
-      </div>
-      <div class="field span-2">
-        <label><input type="checkbox" id="ioff-rt" /> 同时内嵌对应平台的离线 Python 3.12 + IPMI(pyghmi)/SSH(paramiko) 组件（不勾选为极速轻量纯脚本包；勾选约 +31~37 MB）</label>
-      </div>
-      <div class="field span-2">
-        <div style="padding:8px 10px;border-radius:6px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);font-size:12px;line-height:1.5">
-          安全提示：该离线包包含所选设备的<strong>明文用户名与密码</strong>（位于 <code>devices.json</code> 与离线脚本内），请仅在客户授权环境内使用并在巡检结束后及时删除；脚本产出的回传日志包会自动脱敏且不含密码。
-        </div>
-      </div>
-    </div>`,
-    [
-      { label: "取消" },
-      {
-        label: "确认导出离线巡检包", cls: "btn-primary", onClick: async (btn) => {
-          const plat = (document.querySelector('input[name="ioff-plat"]:checked') || {}).value || "linux";
-          const includeRt = document.getElementById("ioff-rt").checked;
-          btn.disabled = true;
-          btn.textContent = "正在打包...";
-          try {
-            await downloadFile("/api/diag/export-portable-kit", {
-              method: "POST",
-              json: {
-                customer_name: customerName,
-                device_ids: deviceIds,
-                protocols,
-                tool_overrides: toolOverrides,
-                platform: plat,
-                include_passwords: true,
-                include_python_runtime: includeRt,
-                archive_format: plat === "windows" ? "zip" : "tar.gz",
-                concurrency: conc,
-                timeout,
-              },
-            });
-            closeModal();
-            toast(`已开始下载 ${plat === "windows" ? "Windows (.zip)" : "Linux (.tar.gz)"} 离线巡检包`);
-          } catch (err) {
-            toast(err.message, "err");
-            btn.disabled = false;
-            btn.textContent = "确认导出离线巡检包";
-          }
-        }
-      }
-    ]
-  );
-}
-
-function openPortableExportModal(customerName, deviceCount = 0) {
-  if (!customerName) return toast("请先选择客户", "warn");
-  openModal(
-    `导出「${customerName}」离线巡检工具包`,
-    `<div class="form-grid">
-      <div class="field span-2">
-        <div class="muted" style="font-size:12.5px;line-height:1.6">
-          将导出包含 <strong>device_list.xlsx</strong>（${deviceCount} 台设备）、全部 <strong>巡检指令集</strong>、<strong>Linux/Win 启动脚本</strong> 的单客户离线巡检包。客户机解压运行后自动生成脱敏日志 <code>.tar.gz</code>。
-        </div>
-      </div>
-      <div class="field">
-        <label>打包格式</label>
-        <select id="mpk-fmt">
-          <option value="tar.gz" selected>.tar.gz（推荐，Linux / Win 通用）</option>
-          <option value="zip">.zip（方便 Windows 解压）</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>并发 / 超时(秒)</label>
-        <div style="display:flex;gap:8px">
-          <input type="number" id="mpk-conc" min="1" max="20" value="${(state.settings && state.settings.default_concurrency) || 5}" style="width:90px" />
-          <input type="number" id="mpk-to" min="5" max="180" value="${(state.settings && state.settings.default_timeout) || 25}" style="width:90px" />
-        </div>
-      </div>
-      <div class="field span-2">
-        <label><input type="checkbox" id="mpk-rt" checked /> 内嵌离线 Python 3.12 + IPMI(pyghmi/ipmitool RPM) & Paramiko SSH 组件（约 +68 MB，免安装开箱即用）</label>
-      </div>
-      <div class="field span-2">
-        <label><input type="checkbox" id="mpk-pwd" /> 在 Excel 中包含已保存的设备密码（默认不导出）</label>
-      </div>
-    </div>`,
-    [
-      { label: "取消" },
-      {
-        label: "立即导出 .tar.gz / .zip", cls: "btn-primary", onClick: async (btn) => {
-          btn.disabled = true;
-          btn.textContent = "正在打包...";
-          try {
-            await downloadFile("/api/diag/export-portable-kit", {
-              method: "POST",
-              json: {
-                customer_name: customerName,
-                include_passwords: document.getElementById("mpk-pwd").checked,
-                include_python_runtime: document.getElementById("mpk-rt").checked,
-                archive_format: document.getElementById("mpk-fmt").value,
-                concurrency: Number(document.getElementById("mpk-conc").value || 5),
-                timeout: Number(document.getElementById("mpk-to").value || 25),
-              },
-            });
-            closeModal();
-            toast(`已开始下载「${customerName}」离线巡检包`);
-          } catch (err) {
-            toast(err.message, "err");
-            btn.disabled = false;
-            btn.textContent = "立即导出 .tar.gz / .zip";
-          }
-        }
-      }
-    ]
-  );
-}
-
 function openExportModal(kind) {
   const isAssets = kind === "assets";
   openModal(
@@ -3414,7 +3303,7 @@ function openAnalyzeModal(defaultDate, defaultTime, selectedBatchKeys = null) {
     : (defaultDate && defaultTime ? [`${defaultDate}|${defaultTime}`] : []);
   const isMerge = preselected.length > 1;
   openModal(
-    isMerge ? `合并生成巡检报告（已选 ${preselected.length} 批）` : "生成巡检报告 (Word + Markdown)",
+    isMerge ? `合并生成 MD 巡检报告（已选 ${preselected.length} 批）` : "生成 MD 巡检报告",
     `<div class="form-grid">
       <div class="field span-2">
         <label>${isMerge ? "将合并以下批次（按时间顺序，重复设备以最新结果为准）" : "选择巡检批次"}</label>
@@ -3449,16 +3338,21 @@ function openAnalyzeModal(defaultDate, defaultTime, selectedBatchKeys = null) {
                 time_str: batches[0].time_str,
                 batches,
                 use_ai: document.getElementById("an-use-ai").checked,
+                generate_docx: false,
                 inspector_name: document.getElementById("an-inspector").value.trim() || "运维工程师",
                 report_title: document.getElementById("an-title").value.trim(),
                 custom_prompt: document.getElementById("an-prompt").value.trim(),
               },
             });
             closeModal();
-            toast(`报告已生成（Word + Markdown）：${res.report.report_dir}`);
+            toast(`MD 报告已生成，正在打开排版工作台`);
             await loadCustomersOnly();
             await loadCustomerData(state.currentCustomer);
-            switchView("reports");
+            if (res.report && res.report.json_file) {
+              await openReportStudio(res.report.json_file);
+            } else {
+              switchView("reports");
+            }
           } catch (err) {
             toast(err.message, "err");
             btn.disabled = false;
@@ -3702,18 +3596,38 @@ function openChangePasswordModal() {
 
 // ---------- View 9: Help Docs ----------
 async function renderHelp(root) {
-  setHeader("帮助文档", "docs/HELP.md");
-  if (!state.helpMarkdown) {
-    root.innerHTML = `<div class="card"><div class="muted">正在加载帮助文档...</div></div>`;
-    try {
-      const data = await api("/api/help");
-      state.helpMarkdown = data.content || "";
-    } catch (err) {
-      root.innerHTML = `<div class="card empty-state"><h3>加载帮助文档失败</h3><p>${esc(err.message)}</p></div>`;
-      return;
+  const tab = state.helpTab || "help";
+  setHeader("帮助文档", tab === "api" ? "docs/API_REFERENCE.md" : "docs/HELP.md");
+  root.innerHTML = `
+    <div class="card">
+      <div class="tabs">
+        <button class="tab-btn ${tab === "help" ? "active" : ""}" data-htab="help">使用手册</button>
+        <button class="tab-btn ${tab === "api" ? "active" : ""}" data-htab="api">Redfish 与存储 API 参考手册</button>
+      </div>
+      <div id="help-md-host" class="md-preview"><div class="muted">正在加载...</div></div>
+    </div>
+  `;
+  root.querySelectorAll("[data-htab]").forEach(b => {
+    b.onclick = () => { state.helpTab = b.dataset.htab; renderHelp(root); };
+  });
+  try {
+    if (tab === "api") {
+      if (!state.apiRefMarkdown) {
+        const res = await api("/api/help?doc=api");
+        state.apiRefMarkdown = res.content || "";
+      }
+      document.getElementById("help-md-host").innerHTML = renderMarkdownSafe(state.apiRefMarkdown);
+    } else {
+      if (!state.helpMarkdown) {
+        const res = await api("/api/help?doc=help");
+        state.helpMarkdown = res.content || "";
+      }
+      document.getElementById("help-md-host").innerHTML = renderMarkdownSafe(state.helpMarkdown);
     }
+  } catch (err) {
+    const host = document.getElementById("help-md-host");
+    if (host) host.innerHTML = `<div class="auth-err">${esc(err.message)}</div>`;
   }
-  root.innerHTML = `<div class="card"><div class="md-preview">${renderMarkdownSafe(state.helpMarkdown)}</div></div>`;
 }
 
 // ---------- Auth Overlay ----------
@@ -3760,8 +3674,10 @@ function showAuthOverlay(setupRequired) {
       }
     };
   } else {
-    titleEl.textContent = "登录 InspectTool";
-    subEl.textContent = "机房设备巡检平台 · 请输入账号与密码";
+    const bt = (state.brand && state.brand.app_title) || "InspectTool";
+    const bs = (state.brand && state.brand.app_subtitle) || "机房设备巡检平台";
+    titleEl.textContent = `登录 ${bt}`;
+    subEl.textContent = `${bs} · 请输入账号与密码`;
     host.innerHTML = `
       <form id="auth-login-form" class="form-grid" style="grid-template-columns:1fr">
         <div class="field"><label>用户名</label><input type="text" id="login-user" required autocomplete="username" value="admin" /></div>
@@ -3825,6 +3741,10 @@ function initApp() {
   document.getElementById("modal-backdrop").onclick = (e) => {
     if (e.target.id === "modal-backdrop") closeModal();
   };
+
+  api("/api/brand")
+    .then(b => { if (typeof applyBrandUI === "function") applyBrandUI(b); })
+    .catch(() => {});
 
   api("/api/auth/status")
     .then(async (st) => {

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import threading
 import uuid
-from datetime import datetime
+import zipfile
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,9 @@ from app.config import (
     SETTINGS_FILE,
     customer_device_file,
     customer_dir,
+    customer_log_archive_dir,
     customer_log_dir,
+    customer_report_archive_dir,
     customer_report_dir,
     ensure_base_dirs,
     sanitize_segment,
@@ -177,6 +181,32 @@ def _load_customers_raw() -> list[dict[str, Any]]:
     return items
 
 
+def _calc_maintenance_meta(start: str, end: str) -> tuple[int | None, str]:
+    s_end = (end or "").strip()[:10]
+    if not s_end:
+        return None, ""
+    try:
+        end_dt = datetime.strptime(s_end, "%Y-%m-%d").date()
+        days_left = (end_dt - datetime.now().date()).days
+    except ValueError:
+        return None, ""
+    if days_left < 0:
+        return days_left, "expired"
+    if days_left <= 30:
+        return days_left, "expiring"
+    return days_left, "active"
+
+
+def _count_customer_runs(log_base: Path) -> int:
+    count = 0
+    if not log_base.exists():
+        return 0
+    for day_dir in log_base.iterdir():
+        if day_dir.is_dir() and day_dir.name != "_archive":
+            count += sum(1 for t_dir in day_dir.iterdir() if t_dir.is_dir())
+    return count
+
+
 def list_customers() -> list[dict[str, Any]]:
     with _LOCK:
         items = _load_customers_raw()
@@ -189,19 +219,26 @@ def list_customers() -> list[dict[str, Any]]:
                 t = d.get("device_type", "other")
                 type_counts[t] = type_counts.get(t, 0) + 1
             rep_dir = customer_report_dir(name)
-            report_count = len(list(rep_dir.rglob("*.docx"))) if rep_dir.exists() else 0
-            log_base = customer_log_dir(name)
-            run_count = 0
-            if log_base.exists():
-                for day_dir in log_base.iterdir():
-                    if day_dir.is_dir():
-                        run_count += sum(1 for t_dir in day_dir.iterdir() if t_dir.is_dir())
+            rep_arch = customer_report_archive_dir(name)
+            report_count = sum(1 for p in rep_dir.rglob("*.json") if "archive" not in p.relative_to(rep_dir).parts) if rep_dir.exists() else 0
+            arch_report_count = len(list(rep_arch.rglob("*.json"))) if rep_arch.exists() else 0
+            run_count = _count_customer_runs(customer_log_dir(name))
+            arch_run_count = _count_customer_runs(customer_log_archive_dir(name))
+            m_start = str(item.get("maintenance_start") or "")
+            m_end = str(item.get("maintenance_end") or "")
+            days_left, m_status = _calc_maintenance_meta(m_start, m_end)
             result.append({
                 **item,
+                "maintenance_start": m_start,
+                "maintenance_end": m_end,
+                "maintenance_days_left": days_left,
+                "maintenance_status": m_status,
                 "device_count": len(devices),
                 "type_counts": type_counts,
                 "report_count": report_count,
+                "archived_report_count": arch_report_count,
                 "inspection_run_count": run_count,
+                "archived_run_count": arch_run_count,
                 "device_list_path": f"data/{name}/device_list.json",
                 "report_dir_path": f"data/{name}/report/",
                 "log_dir_path": f"log/{name}/",
@@ -217,10 +254,31 @@ def get_customer(name: str) -> dict[str, Any] | None:
     return None
 
 
-def create_customer(name: str, description: str = "", contact: str = "", location: str = "") -> dict[str, Any]:
+def _norm_date_str(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    try:
+        return datetime.strptime(s[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"日期格式应为 YYYY-MM-DD：{s}") from exc
+
+
+def create_customer(
+    name: str,
+    description: str = "",
+    contact: str = "",
+    location: str = "",
+    maintenance_start: str = "",
+    maintenance_end: str = "",
+) -> dict[str, Any]:
     safe_name = sanitize_segment(name, "客户名称")
     if safe_name.lower() == "inspect":
         raise ValueError("客户名称不能为保留名 inspect")
+    m_start = _norm_date_str(maintenance_start)
+    m_end = _norm_date_str(maintenance_end)
+    if m_start and m_end and m_end < m_start:
+        raise ValueError("维保结束日期不能早于维保开始日期")
     with _LOCK:
         items = _load_customers_raw()
         if any(c["name"] == safe_name for c in items):
@@ -231,6 +289,8 @@ def create_customer(name: str, description: str = "", contact: str = "", locatio
             "description": description.strip(),
             "contact": contact.strip(),
             "location": location.strip(),
+            "maintenance_start": m_start,
+            "maintenance_end": m_end,
             "created_at": now,
             "updated_at": now,
         }
@@ -252,6 +312,8 @@ def update_customer(
     description: str | None = None,
     contact: str | None = None,
     location: str | None = None,
+    maintenance_start: str | None = None,
+    maintenance_end: str | None = None,
 ) -> dict[str, Any]:
     old_name = sanitize_segment(name, "客户名称")
     with _LOCK:
@@ -299,6 +361,12 @@ def update_customer(
             items[idx]["contact"] = contact.strip()
         if location is not None:
             items[idx]["location"] = location.strip()
+        new_start = _norm_date_str(maintenance_start) if maintenance_start is not None else str(items[idx].get("maintenance_start") or "")
+        new_end = _norm_date_str(maintenance_end) if maintenance_end is not None else str(items[idx].get("maintenance_end") or "")
+        if new_start and new_end and new_end < new_start:
+            raise ValueError("维保结束日期不能早于维保开始日期")
+        items[idx]["maintenance_start"] = new_start
+        items[idx]["maintenance_end"] = new_end
         items[idx]["updated_at"] = now_iso()
         try:
             write_json_atomic(CUSTOMERS_FILE, items, backup=True)
@@ -316,6 +384,133 @@ def update_customer(
                     pass
             raise
         return get_customer(target_name) or items[idx]
+
+
+def export_customer_archive_zip(customer_name: str) -> tuple[str, bytes]:
+    """Export all customer files (metadata, devices, ignore rules, active+archived reports & logs) as ZIP."""
+    safe_name = ensure_customer_exists(customer_name)
+    cust_info = get_customer(safe_name) or {"name": safe_name}
+    c_dir = customer_dir(safe_name)
+    l_dir = customer_log_dir(safe_name)
+
+    buf = io.BytesIO()
+    file_count = 0
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("customer_info.json", json.dumps(cust_info, ensure_ascii=False, indent=2))
+        readme = (
+            f"客户「{safe_name}」全量数据备份\n"
+            f"导出时间：{now_iso()}\n"
+            "目录说明：\n"
+            f"- customer_info.json：客户基础信息与维保起止日期\n"
+            f"- data/{safe_name}/：设备清单（密码保留加密密文）、忽略规则及全部巡检报告（含 archive 归档）\n"
+            f"- log/{safe_name}/：全部巡检原始日志（含 _archive 归档）\n"
+        )
+        zf.writestr("README.txt", readme)
+        if c_dir.exists():
+            for item in sorted(c_dir.rglob("*")):
+                if item.is_file():
+                    arc = f"data/{safe_name}/{item.relative_to(c_dir).as_posix()}"
+                    zf.write(item, arcname=arc)
+                    file_count += 1
+        if l_dir.exists():
+            for item in sorted(l_dir.rglob("*")):
+                if item.is_file():
+                    arc = f"log/{safe_name}/{item.relative_to(l_dir).as_posix()}"
+                    zf.write(item, arcname=arc)
+                    file_count += 1
+    _LOG.info("Exported full backup for customer %s (%d files)", safe_name, file_count)
+    fname = f"{safe_name}_全量数据备份_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    return fname, buf.getvalue()
+
+
+def _parse_folder_date(name: str) -> datetime | None:
+    try:
+        return datetime.strptime(name[:10], "%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def archive_customer_data(customer_name: str, days: int = 30) -> dict[str, Any]:
+    """Move log batches and reports older than `days` into _archive/ and archive/ directories."""
+    safe_name = ensure_customer_exists(customer_name)
+    cutoff = (datetime.now() - timedelta(days=days)).date()
+    moved_logs = 0
+    moved_reports = 0
+
+    with _LOCK:
+        # 1. Archive logs: log/<customer>/<YYYY-MM-DD>/* -> log/<customer>/_archive/<YYYY-MM-DD>/*
+        l_base = customer_log_dir(safe_name)
+        l_arch = customer_log_archive_dir(safe_name)
+        if l_base.exists():
+            for day_dir in list(l_base.iterdir()):
+                if not day_dir.is_dir() or day_dir.name == "_archive":
+                    continue
+                dt = _parse_folder_date(day_dir.name)
+                if not dt or dt.date() >= cutoff:
+                    continue
+                dest_day = l_arch / day_dir.name
+                dest_day.mkdir(parents=True, exist_ok=True)
+                for time_dir in list(day_dir.iterdir()):
+                    if not time_dir.is_dir():
+                        continue
+                    dest = dest_day / time_dir.name
+                    if dest.exists():
+                        dest = dest_day / f"{time_dir.name}_{uuid.uuid4().hex[:4]}"
+                    shutil.move(str(time_dir), str(dest))
+                    moved_logs += 1
+                try:
+                    if not any(day_dir.iterdir()):
+                        day_dir.rmdir()
+                except OSError:
+                    pass
+
+        # 2. Archive reports: data/<customer>/report/<YYYY-MM-DD>/* -> data/<customer>/report/archive/<YYYY-MM-DD>/*
+        r_base = customer_report_dir(safe_name)
+        r_arch = customer_report_archive_dir(safe_name)
+        if r_base.exists():
+            for day_dir in list(r_base.iterdir()):
+                if not day_dir.is_dir() or day_dir.name == "archive":
+                    continue
+                dt = _parse_folder_date(day_dir.name)
+                if not dt or dt.date() >= cutoff:
+                    continue
+                dest_day = r_arch / day_dir.name
+                dest_day.mkdir(parents=True, exist_ok=True)
+                for f in list(day_dir.iterdir()):
+                    dest = dest_day / f.name
+                    if dest.exists():
+                        dest = dest_day / f"{f.stem}_{uuid.uuid4().hex[:4]}{f.suffix}"
+                    shutil.move(str(f), str(dest))
+                    if f.suffix.lower() == ".json":
+                        moved_reports += 1
+                try:
+                    if not any(day_dir.iterdir()):
+                        day_dir.rmdir()
+                except OSError:
+                    pass
+
+    return {
+        "customer_name": safe_name,
+        "days": days,
+        "cutoff_date": cutoff.strftime("%Y-%m-%d"),
+        "archived_runs": moved_logs,
+        "archived_reports": moved_reports,
+    }
+
+
+def auto_archive_all_customers(days: int = 30) -> dict[str, int]:
+    total_runs = 0
+    total_reps = 0
+    for c in _load_customers_raw():
+        try:
+            res = archive_customer_data(c["name"], days=days)
+            total_runs += res["archived_runs"]
+            total_reps += res["archived_reports"]
+        except Exception as exc:
+            _LOG.warning("Auto-archive failed for %s: %s", c.get("name"), exc)
+    if total_runs or total_reps:
+        _LOG.info("Auto-archived >%dd data: %d log runs, %d reports", days, total_runs, total_reps)
+    return {"archived_runs": total_runs, "archived_reports": total_reps}
 
 
 def delete_customer(name: str, delete_logs: bool = False) -> None:

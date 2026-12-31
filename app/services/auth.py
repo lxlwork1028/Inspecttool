@@ -423,6 +423,18 @@ def change_own_password(username: str, old_password: str, new_password: str) -> 
         return public_user(target)
 
 
+def verify_admin_password(password: str) -> bool:
+    """Verify password against built-in admin account (used for high-risk confirmations)."""
+    if not password:
+        return False
+    with _LOCK:
+        users = _load_users_unsafe()
+        admin = next((u for u in users if u["username"] == "admin"), None)
+        if not admin or not admin.get("password_hash"):
+            return False
+        return security.verify_password(password, admin["password_hash"])
+
+
 def delete_user(username: str) -> None:
     uname = (username or "").strip()
     if uname == "admin":

@@ -67,7 +67,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     auth.ensure_users_initialized()
     tool_registry.ensure_default_presets(overwrite=True)
     excel_service.generate_device_template()
-    report_generator.generate_word_template()
     return tmp_path
 
 
@@ -282,7 +281,7 @@ def test_bundle_parsers_and_diag_api(isolated_env: Path):
     rep = data["report"]
     assert rep["stats"]["total"] == 5
     assert rep["stats"]["critical"] >= 2  # SDS Absent PSU/cr temp + CAS mem level=1
-    docx_path = analyzer.resolve_report_file("诊断测试客户", rep["docx_file"])
+    docx_path = analyzer.ensure_report_docx("诊断测试客户", rep["json_file"])
     doc = Document(str(docx_path))
     full_text = "\n".join(p.text for p in doc.paragraphs)
     for tbl in doc.tables:
@@ -326,8 +325,8 @@ def test_demo_seed_analyze_word_and_zip(isolated_env: Path):
     assert "演示银行" in full_text
     assert "{{" not in full_text  # All placeholders should be replaced cleanly
     # Verify Chapter 1 includes the device list table with required columns and no AI-flavored wording
-    # Verify new restrained 7-chapter report spec (srv_inspect_tool convention)
-    for required in ("1. 巡检概况", "2. 设备清单", "设备名称", "类型", "型号", "序列号", "状态", "PowerEdge R750", "DL98K23"):
+    # Verify new modular v0.4.0 standard report headings & restrained content
+    for required in ("1. 巡检概览", "2. 统计图表", "3. 设备列表", "4. 告警列表", "5. 处理意见", "6. 设备详细信息", "设备名称", "类型", "型号", "序列号", "状态", "PowerEdge R750", "DL98K23"):
         assert required in full_text, f"缺少字段: {required}"
     for forbidden in ("分析引擎", "AI 综合诊断", "AI 模型", "规则引擎", "自动化巡检", "Redfish 状态", "生成时间："):
         assert forbidden not in full_text, f"报告中不应出现: {forbidden}"
@@ -340,8 +339,9 @@ def test_demo_seed_analyze_word_and_zip(isolated_env: Path):
     md_text = md_path.read_text(encoding="utf-8")
     assert "分析引擎" not in md_text
     assert "| 序号 | 设备名称 | 管理 IP | 类型 | 型号 | 序列号 | 状态 |" in md_text
-    assert "## 1. 巡检概况" in md_text
-    assert "## 6. 巡检项状态矩阵" in md_text
+    assert "## 1. 巡检概览" in md_text
+    assert "## 6. 设备详细信息" in md_text
+    assert "**巡检项状态矩阵**" in md_text
     assert "单台原始数据归档于" in md_text
 
     # Batch ZIP export
@@ -432,7 +432,7 @@ def test_fastapi_endpoints_smoke(isolated_env: Path):
         "use_ai": False,
     })
     assert rep.status_code == 200
-    docx_rel = rep.json()["report"]["docx_file"]
+    docx_rel = rep.json()["report"]["json_file"][:-5] + ".docx"
     dl = client.get(f"/api/customers/{cname}/reports/download", params={"path": docx_rel})
     assert dl.status_code == 200 and dl.content[:2] == b"PK"
 
@@ -441,142 +441,41 @@ def test_fastapi_endpoints_smoke(isolated_env: Path):
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/api/templates/device-excel").status_code == 200
-    assert client.get("/api/templates/report-word").status_code == 200
+    assert client.get("/api/templates/report-word").status_code == 404
 
 
-def test_portable_kit_roundtrip(isolated_env: Path):
-    """Test exporting a Linux/Win portable kit, running stdlib XLSX + inspector, and importing returned .tar.gz."""
-    import importlib.util
+def test_portable_return_bundle_import(isolated_env: Path):
+    """Verify legacy returned portable_inspector .tar.gz archives can still be imported & reported."""
     import json
-    import sys
     import tarfile
-    from app.main import app
 
     client = _auth_client()
     storage.create_customer("离岸客户A")
-    storage.batch_add_or_upsert_devices("离岸客户A", [
-        {
-            "name": "SRV-OFF-01",
-            "ip": "10.99.1.10",
-            "bmc_ip": "10.99.100.10",
-            "device_type": "server",
-            "vendor": "Dell",
-            "model": "PowerEdge R740",
-            "serial_number": "OFFSN001",
-            "redfish_user": "root",
-            "redfish_password": "TopSecretPassword99!",
-            "preferred_protocols": ["redfish", "ipmi"],
-        },
-        {
-            "name": "SW-OFF-01",
-            "ip": "10.99.3.1",
-            "device_type": "switch",
-            "vendor": "H3C",
-            "model": "S5560",
-            "serial_number": "SWSN002",
-            "ssh_user": "admin",
-            "ssh_password": "SwitchSecret88!",
-            "preferred_protocols": ["ssh"],
-        },
-    ])
-
-    # 1. Export .tar.gz kit WITHOUT passwords
-    r_tgz = client.post("/api/diag/export-portable-kit", json={
-        "customer_name": "离岸客户A",
-        "include_passwords": False,
-        "archive_format": "tar.gz",
-    })
-    assert r_tgz.status_code == 200
-    kit_dir = isolated_env / "extracted_kit"
-    kit_dir.mkdir()
-    kit_tar = isolated_env / "kit.tar.gz"
-    kit_tar.write_bytes(r_tgz.content)
-    with tarfile.open(kit_tar, "r:gz") as tf:
-        members = {m.name.split("/", 1)[1]: m for m in tf.getmembers() if "/" in m.name}
-        assert "portable_inspector.py" in members
-        assert "run_linux.sh" in members
-        assert "run_windows.bat" in members
-        assert "device_list.xlsx" in members
-        assert "config.json" in members
-        assert sum(1 for k in members if k.startswith("tools/") and k.endswith(".json")) >= 22
-        assert (members["run_linux.sh"].mode & 0o111) != 0  # Executable bit set!
-        sh_bytes = tf.extractfile(members["run_linux.sh"]).read()
-        assert b"\r\n" not in sh_bytes  # LF only for Linux
-        bat_bytes = tf.extractfile(members["run_windows.bat"]).read()
-        assert b"\r\n" in bat_bytes and all(b < 128 for b in bat_bytes)  # Pure ASCII + CRLF for Windows
-        # Extract cleanly
-        for m in tf.getmembers():
-            rel = m.name.split("/", 1)[1] if "/" in m.name else m.name
-            dest = kit_dir / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if m.isfile():
-                dest.write_bytes(tf.extractfile(m).read())
-
-    # Also verify .zip export works
-    r_zip = client.post("/api/diag/export-portable-kit", json={
-        "customer_name": "离岸客户A",
-        "include_passwords": True,
-        "archive_format": "zip",
-    })
-    assert r_zip.status_code == 200 and r_zip.content[:2] == b"PK"
-
-    # Verify runtime endpoint returns structured availability (portable/runtime is gitignored)
-    rt_info = client.get("/api/diag/portable-runtime").json()
-    assert isinstance(rt_info.get("available"), bool) and isinstance(rt_info.get("files"), list)
-
-    # 2. Load portable_inspector.py in isolation & verify pure-stdlib XLSX reader (NO openpyxl!)
-    spec = importlib.util.spec_from_file_location("portable_inspector_test", str(kit_dir / "portable_inspector.py"))
-    pi = importlib.util.module_from_spec(spec)
-    sys.modules["portable_inspector_test"] = pi
-    spec.loader.exec_module(pi)
-
-    loaded = pi.load_devices_file(kit_dir / "device_list.xlsx")
-    assert len(loaded) == 2
-    by_name = {d["name"]: d for d in loaded}
-    assert by_name["SRV-OFF-01"]["preferred_protocols"][0] == "redfish"
-    assert not by_name["SRV-OFF-01"].get("redfish_password")  # Passwords were excluded!
-    assert by_name["SW-OFF-01"]["preferred_protocols"] == ["ssh"]
-
-    tools = pi.load_tools(kit_dir / "tools")
-    assert len(tools) >= 22
-    m_srv = pi.match_tools(by_name["SRV-OFF-01"], tools)
-    assert m_srv and m_srv[0]["protocol"] == "redfish"
-    m_sw = pi.match_tools(by_name["SW-OFF-01"], tools)
-    assert m_sw and m_sw[0]["protocol"] == "ssh"
-
-    # 3. Simulate executing portable_inspector on a Redfish server with a critical sensor & secret password
-    by_name["SRV-OFF-01"]["redfish_password"] = "TopSecretPassword99!"
-
-    class FakeRF:
-        def __init__(self, device, timeout=20):
-            pass
-        def __enter__(self):
-            return self
-        def __exit__(self, *a):
-            pass
-        def run_command(self, cmd, secrets):
-            out_obj = {"Name": "System", "Status": {"Health": "Critical", "State": "Enabled"}}
-            raw = json.dumps(out_obj) + " TopSecretPassword99!"
-            return {
-                "command_id": cmd["id"],
-                "name": cmd["name"],
-                "category": cmd.get("category", "system"),
-                "command": cmd["command"],
-                "protocol": "redfish",
-                "ok": True,
-                "output": pi.redact_secrets(raw, secrets),
-                "error": "",
-                "duration_ms": 12,
-                "structured": out_obj,
-            }
-
     run_dir = isolated_env / "portable_out" / "2026-12-27" / "20-15-00"
     run_dir.mkdir(parents=True)
-    pi.StdlibRedfishClient = FakeRF
-    rec = pi.inspect_device(by_name["SRV-OFF-01"], tools, None, 15, True, run_dir)
-    assert rec["status"] == "success"
-    assert "TopSecretPassword99!" not in (run_dir / rec["raw_txt_file"]).read_text(encoding="utf-8")
-
+    rec = {
+        "device_id": "srv_off_1",
+        "device_name": "SRV-OFF-01",
+        "ip": "10.99.100.10",
+        "bmc_ip": "10.99.100.10",
+        "device_type": "server",
+        "vendor": "Dell",
+        "model": "PowerEdge R740",
+        "serial_number": "OFFSN001",
+        "status": "success",
+        "tool_runs": [{
+            "protocol": "redfish",
+            "commands": [{
+                "command_id": "sys",
+                "name": "系统信息",
+                "category": "system",
+                "protocol": "redfish",
+                "ok": True,
+                "structured": {"Name": "System", "Model": "PowerEdge R740", "SerialNumber": "OFFSN001", "Status": {"Health": "Critical", "State": "Enabled"}},
+            }],
+        }],
+    }
+    (run_dir / "srv_off_1.json").write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
     manifest = {
         "job_id": "portable_test1",
         "source": "portable_inspector",
@@ -597,7 +496,6 @@ def test_portable_kit_roundtrip(isolated_env: Path):
         for f in sorted(run_dir.iterdir()):
             tf.add(f, arcname=f"2026-12-27/20-15-00/{f.name}")
 
-    # 4. Import returned .tar.gz back into InspectTool and generate Word report!
     r_imp = client.post("/api/diag/import-local", json={
         "customer_name": "离岸客户A",
         "paths": [str(ret_tar)],
@@ -611,8 +509,8 @@ def test_portable_kit_roundtrip(isolated_env: Path):
     assert imp_data["devices"][0]["source_format"] == "portable_result"
     assert imp_data["report"]["stats"]["critical"] == 1
 
-    # Verify Word report contains real SN/model and zero AI wording
-    docx_path = analyzer.resolve_report_file("离岸客户A", imp_data["report"]["docx_file"])
+    # Verify Word report rendered on demand contains real SN/model and zero AI wording
+    docx_path = analyzer.ensure_report_docx("离岸客户A", imp_data["report"]["json_file"])
     doc = Document(str(docx_path))
     txt = "\n".join(p.text for p in doc.paragraphs)
     for tbl in doc.tables:
@@ -804,125 +702,13 @@ def test_v023_redfish_catalog_excel_smart_import_and_semantics(isolated_env: Pat
     assert not any("Margin" in str(f) for f in analyzed["findings"])
 
 
-def test_v025_slim_offline_kit_and_curl_scripts(isolated_env: Path):
+def test_v025_shell_return_bundle_import(isolated_env: Path):
+    """Verify pure-Shell returned archive (portable_shell + raw/<slug>/) still imports & reports."""
     import json
-    import subprocess
     import tarfile
-    from app.main import app
 
     client = _auth_client()
     storage.create_customer("离线脚本客户")
-    res = storage.batch_add_or_upsert_devices("离线脚本客户", [
-        {
-            "name": "R740-01",
-            "bmc_ip": "192.168.50.10",
-            "device_type": "server",
-            "vendor": "Dell",
-            "redfish_user": "root",
-            "redfish_password": "P@ss'w0rd$123!",
-            "ipmi_user": "root",
-            "ipmi_password": "P@ss'w0rd$123!",
-            "preferred_protocols": ["redfish", "ipmi"],
-        },
-        {
-            "name": "HW-S5700",
-            "bmc_ip": "192.168.50.20",
-            "device_type": "switch",
-            "vendor": "华为/超聚变",
-            "ssh_user": "admin",
-            "ssh_password": "Sw$Pwd'456",
-            "preferred_protocols": ["ssh"],
-        },
-        {
-            "name": "NOT-SELECTED",
-            "bmc_ip": "192.168.50.99",
-            "device_type": "server",
-            "vendor": "Dell",
-            "redfish_user": "root",
-            "redfish_password": "ignored",
-            "preferred_protocols": ["redfish"],
-        },
-    ])
-    assert res["added"] == 3
-    devs = {d["name"]: d for d in storage.list_devices("离线脚本客户")}
-    sel_ids = [devs["R740-01"]["id"], devs["HW-S5700"]["id"]]
-
-    # 1. Linux slim kit (.tar.gz)
-    r_lnx = client.post("/api/diag/export-portable-kit", json={
-        "customer_name": "离线脚本客户",
-        "device_ids": sel_ids,
-        "protocols": ["redfish", "ipmi", "ssh"],
-        "platform": "linux",
-        "include_passwords": True,
-        "include_python_runtime": False,
-        "archive_format": "tar.gz",
-    })
-    assert r_lnx.status_code == 200, r_lnx.text
-    lnx_tar = isolated_env / "lnx_kit.tar.gz"
-    lnx_tar.write_bytes(r_lnx.content)
-    with tarfile.open(lnx_tar, "r:gz") as tf:
-        members = {m.name.split("/", 1)[1]: m for m in tf.getmembers() if "/" in m.name}
-        assert "devices.json" in members
-        assert "inspect_curl.sh" in members
-        assert "run_linux.sh" in members
-        assert "device_list.xlsx" not in members
-        assert "inspect_curl.ps1" not in members
-        assert not any(k.startswith("runtime/") for k in members)
-        assert (members["inspect_curl.sh"].mode & 0o111) != 0
-        sh_bytes = tf.extractfile(members["inspect_curl.sh"]).read()
-        assert b"\r\n" not in sh_bytes
-        sh_text = sh_bytes.decode("utf-8")
-        assert "P@ss'\"'\"'w0rd$123!" in sh_text  # Proper POSIX single-quote escaping!
-        assert "NOT-SELECTED" not in sh_text
-
-        dj = json.loads(tf.extractfile(members["devices.json"]).read().decode("utf-8"))
-        assert dj["device_count"] == 2
-        by_n = {d["name"]: d for d in dj["devices"]}
-        assert by_n["R740-01"]["ip"] == "192.168.50.10"
-        assert by_n["R740-01"]["redfish"]["password"] == "P@ss'w0rd$123!"
-        assert by_n["HW-S5700"]["ssh"]["password"] == "Sw$Pwd'456"
-        assert "NOT-SELECTED" not in by_n
-        assert "location" not in by_n["R740-01"] and "notes" not in by_n["R740-01"]
-
-    # 2. Windows slim kit (.zip) + PowerShell AST syntax validation
-    r_win = client.post("/api/diag/export-portable-kit", json={
-        "customer_name": "离线脚本客户",
-        "device_ids": sel_ids,
-        "protocols": ["redfish", "ipmi", "ssh"],
-        "platform": "windows",
-        "include_passwords": True,
-        "include_python_runtime": False,
-        "archive_format": "zip",
-    })
-    assert r_win.status_code == 200, r_win.text
-    win_zip = isolated_env / "win_kit.zip"
-    win_zip.write_bytes(r_win.content)
-    with zipfile.ZipFile(win_zip, "r") as zf:
-        znames = {n.split("/", 1)[1]: n for n in zf.namelist() if "/" in n}
-        assert "devices.json" in znames
-        assert "inspect_curl.ps1" in znames
-        assert "inspect_curl.bat" in znames
-        assert "run_windows.bat" in znames
-        assert "inspect_curl.sh" not in znames
-        assert "device_list.xlsx" not in znames
-        ps_bytes = zf.read(znames["inspect_curl.ps1"])
-        assert ps_bytes.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM for PowerShell 5.1
-        bat_bytes = zf.read(znames["inspect_curl.bat"])
-        assert b"\r\n" in bat_bytes and all(b < 128 for b in bat_bytes)
-        ps_file = isolated_env / "inspect_curl.ps1"
-        ps_file.write_bytes(ps_bytes)
-
-    chk = subprocess.run(
-        [
-            "powershell", "-NoProfile", "-Command",
-            f"$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseFile('{ps_file}',[ref]$t,[ref]$e);if($e.Count -gt 0){{$e|ForEach-Object{{Write-Error $_.Message}};exit 1}};Write-Output 'PS_SYNTAX_OK'",
-        ],
-        capture_output=True, text=True, timeout=15,
-    )
-    assert chk.returncode == 0, f"PowerShell syntax error: {chk.stderr}"
-    assert "PS_SYNTAX_OK" in chk.stdout
-
-    # 3. Verify pure-Shell return archive (portable_shell + raw/<slug>/) imports & generates Word report
     ret_tar = isolated_env / "shell_ret.tar.gz"
     with tarfile.open(ret_tar, "w:gz") as tf:
         def add_bytes(arcname: str, b: bytes):
@@ -964,7 +750,7 @@ def test_v025_slim_offline_kit_and_curl_scripts(isolated_env: Path):
     imp = r_imp.json()
     assert imp["parsed_count"] == 1
     assert imp["report"]["stats"]["critical"] == 1
-    docx_p = analyzer.resolve_report_file("离线脚本客户", imp["report"]["docx_file"])
+    docx_p = analyzer.ensure_report_docx("离线脚本客户", imp["report"]["json_file"])
     doc = Document(str(docx_p))
     full = "\n".join(p.text for p in doc.paragraphs) + "\n" + "\n".join(
         c.text for t in doc.tables for row in t.rows for c in row.cells
@@ -1009,8 +795,6 @@ def test_v027_delete_tools_logs_and_reports(isolated_env: Path):
 
 
 def test_v028_manual_template_report(isolated_env: Path):
-    from app.main import app
-
     client = _auth_client()
     storage.create_customer("手工模版客户")
     storage.batch_add_or_upsert_devices("手工模版客户", [
@@ -1019,52 +803,21 @@ def test_v028_manual_template_report(isolated_env: Path):
         {"name": "SW-01", "bmc_ip": "10.1.3.1", "device_type": "switch", "vendor": "华为/超聚变", "model": "S5700", "serial_number": "SN-SW-1"},
     ])
 
-    resp = client.post("/api/customers/手工模版客户/reports/manual-template")
-    assert resp.status_code == 200 and resp.content[:2] == b"PK"
-    doc = Document(io.BytesIO(resp.content))
+    resp = client.post("/api/customers/手工模版客户/reports/manual-template", json={})
+    assert resp.status_code == 200, resp.text
+    rep = resp.json()["report"]
+    assert rep["source"] == "manual_template"
+    assert rep["stats"]["total"] == 3 and rep["stats"]["healthy"] == 3 and rep["stats"]["critical"] == 0
 
-    full_text = "\n".join(p.text for p in doc.paragraphs)
-    for tbl in doc.tables:
-        for row in tbl.rows:
-            for cell in row.cells:
-                full_text += "\n" + cell.text
+    md = client.get("/api/customers/手工模版客户/reports/content", params={"path": rep["md_file"]}).json()["content"]
+    assert "SRV-01" in md and "STO-01" in md and "SW-01" in md and "SN-STO-1" in md
 
+    docx_dl = client.get("/api/customers/手工模版客户/reports/download", params={"path": rep["docx_file"]})
+    assert docx_dl.status_code == 200 and docx_dl.content[:2] == b"PK"
+    doc = Document(io.BytesIO(docx_dl.content))
+    full_text = "\n".join(p.text for p in doc.paragraphs) + "\n" + "\n".join(
+        c.text for tbl in doc.tables for row in tbl.rows for c in row.cells
+    )
     assert "{{" not in full_text
-    assert "运行正常" in full_text
-    for bad in ("分析引擎", "AI 综合诊断", "AI 模型", "规则引擎", "自动化巡检"):
-        assert bad not in full_text
-
-    # Locate Chapter 1.1, Chapter 2, Chapter 3, and Chapter 5 tables by header row
-    dev_list_tbl = None
-    summary_tbl = None
-    anomaly_tbl = None
-    checklist_tbls = []
-    for tbl in doc.tables:
-        hdr = [c.text.strip() for c in tbl.rows[0].cells]
-        if hdr[:2] == ["序号", "设备名称"]:
-            dev_list_tbl = tbl
-        elif hdr == ["序号", "级别", "设备 / IP", "巡检项", "部件", "问题描述", "处理建议"]:
-            anomaly_tbl = tbl
-        elif hdr == ["序号", "巡检项", "检查内容", "巡检结果", "备注"]:
-            checklist_tbls.append(tbl)
-
-    assert dev_list_tbl is not None
-    dl_text = "\n".join(c.text for r in dev_list_tbl.rows for c in r.cells)
-    for tok in ("服务器（共 1 台）", "存储设备（共 1 台）", "交换机（共 1 台）", "SRV-01", "STO-01", "SW-01", "SN-STO-1", "正常"):
-        assert tok in dl_text, f"Missing {tok} in Chapter 2"
-    # Every non-header, non-category row must be marked 正常
-    data_rows = [r for r in dev_list_tbl.rows[1:] if len({c._tc for c in r.cells}) > 1]
-    assert len(data_rows) == 3
-    assert all(r.cells[6].text.strip() == "正常" for r in data_rows)
-
-    # Chapter 3 has header + 3 blank rows
-    assert anomaly_tbl is not None and len(anomaly_tbl.rows) == 4
-    assert all(c.text.strip() == "" for r in anomaly_tbl.rows[1:] for c in r.cells)
-
-    # Chapter 5: grouped by type with independent subsection + table for every device
-    assert len(checklist_tbls) == 3
-    for sub in ("5.1 服务器（共 1 台）", "5.1.1 SRV-01（10.1.1.1）", "5.2 存储设备（共 1 台）", "5.2.1 STO-01（待填写）", "5.3 交换机（共 1 台）", "5.3.1 SW-01（10.1.3.1）"):
-        assert sub in full_text, f"Missing {sub}"
-    for ctbl in checklist_tbls:
-        assert len(ctbl.rows) >= 10
-        assert all(r.cells[3].text.strip() == "正常" for r in ctbl.rows[1:])
+    assert "SRV-01" in full_text and "STO-01" in full_text and "SW-01" in full_text
+    assert "整体运行正常" in full_text

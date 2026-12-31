@@ -5,14 +5,22 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from app.config import customer_log_dir, customer_report_dir, safe_resolve, sanitize_segment
+from app.config import (
+    customer_log_dir,
+    customer_report_archive_dir,
+    customer_report_dir,
+    safe_resolve,
+    sanitize_segment,
+)
 from app.logging_setup import get_logger
 from app.models import DEVICE_TYPE_LABELS, HEALTH_LABELS
+from app.services import report_layout
 from app.services.storage import (
     list_devices,
     load_settings,
@@ -542,6 +550,14 @@ def _build_check_items(
 
 def rule_analyze_device(record: dict[str, Any], asset_fallback: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run deterministic local health rules over one device's raw inspection record."""
+    if isinstance(record.get("precomputed_analysis"), dict):
+        import copy
+        pre = copy.deepcopy(record["precomputed_analysis"])
+        pre.setdefault("device_id", record.get("device_id", ""))
+        pre.setdefault("device_name", record.get("device_name", ""))
+        pre.setdefault("ip", record.get("ip") or record.get("bmc_ip", ""))
+        pre.setdefault("bmc_ip", record.get("bmc_ip", ""))
+        return pre
     has_structured_diag = "parsed_findings" in record and isinstance(record.get("parsed_findings"), list)
     raw_findings: list[dict[str, str]] = list(record.get("parsed_findings") or []) if has_structured_diag else []
     metrics: dict[str, Any] = dict(record.get("parsed_metrics") or {}) if isinstance(record.get("parsed_metrics"), dict) else {}
@@ -988,8 +1004,9 @@ def analyze_and_generate_report(
     custom_prompt: str = "",
     report_title: str = "",
     batches: list[tuple[str, str]] | None = None,
+    generate_docx: bool = True,
 ) -> dict[str, Any]:
-    """Analyze single or multiple inspection log batches and write JSON/MD/Word reports."""
+    """Analyze single or multiple inspection log batches and write JSON/MD (and optional Word) reports."""
     safe_customer = sanitize_segment(customer_name, "客户名称")
 
     selected_batches: list[tuple[str, str]] = []
@@ -1006,6 +1023,18 @@ def analyze_and_generate_report(
 
     # Sort chronologically so latest batch wins during deduplication
     selected_batches.sort(key=lambda x: (x[0], x[1]))
+
+    # Enforce 15-day maximum span when merging multiple batches
+    if len(selected_batches) >= 2:
+        parsed_dates: list[datetime] = []
+        for sd, _st in selected_batches:
+            try:
+                parsed_dates.append(datetime.strptime(sd[:10], "%Y-%m-%d"))
+            except ValueError as exc:
+                raise ValueError(f"批次日期格式无效（无法校验 15 天跨度）：{sd}") from exc
+        span_days = (max(parsed_dates) - min(parsed_dates)).days
+        if span_days > 15:
+            raise ValueError(f"多批次合并的巡检日期相差不能超过 15 天（当前相距 {span_days} 天）")
 
     batch_records: list[tuple[str, list[dict[str, Any]]]] = []
     for sd, st in selected_batches:
@@ -1101,15 +1130,17 @@ def analyze_and_generate_report(
         lbl = d["device_type_label"]
         type_counts[lbl] = type_counts.get(lbl, 0) + 1
 
-    all_anomalies: list[dict[str, str]] = []
-    all_info_items: list[dict[str, str]] = []
+    all_anomalies: list[dict[str, Any]] = []
+    all_info_items: list[dict[str, Any]] = []
     for da in device_analyses:
         for f in da.get("findings") or []:
             all_anomalies.append({
+                "device_id": da["device_id"],
                 "device_name": da["device_name"],
                 "ip": da["ip"],
                 "device_type_label": da["device_type_label"],
                 "severity": f["severity"],
+                "orig_severity": f["severity"],
                 "severity_label": "严重" if f["severity"] == "critical" else "告警",
                 "category": f.get("category", "general"),
                 "category_title": _cat_title(f.get("category", "general")),
@@ -1117,9 +1148,13 @@ def analyze_and_generate_report(
                 "item": f["item"],
                 "detail": f["detail"],
                 "suggestion": f.get("suggestion", "-"),
+                "ignored": False,
+                "ignore_type": "",
+                "ignore_reason": "",
             })
         for f in da.get("info_findings") or []:
             all_info_items.append({
+                "device_id": da["device_id"],
                 "device_name": da["device_name"],
                 "ip": da["ip"],
                 "severity": "info",
@@ -1185,11 +1220,13 @@ def analyze_and_generate_report(
         "merged_batches": merged_labels,
         "log_dir": f"log/{safe_customer}/{latest_date}/{latest_time}",
         "inspector_name": inspector_name or settings.default_inspector_name,
+        "reviewer_name": "",
         "generated_at": generated_at,
         "overall_status": overall_status,
         "executive_summary": executive_summary,
         "overview_paragraphs": overview_paragraphs,
         "overall_recommendations": overall_recommendations,
+        "recommendation_items": [{"id": f"r_{i+1}", "text": t, "ignored": False} for i, t in enumerate(overall_recommendations)],
         "stats": stats,
         "type_counts": type_counts,
         "category_stats": cat_stats,
@@ -1197,7 +1234,12 @@ def analyze_and_generate_report(
         "anomalies": all_anomalies,
         "info_findings": all_info_items,
         "devices": device_analyses,
+        "layout": report_layout.default_layout(),
     }
+
+    # Apply customer persistent ignore rules & recompute stats cleanly
+    report_layout.apply_ignore_rules_to_report(safe_customer, analysis_payload)
+    report_layout.ensure_report_ids_and_recompute(analysis_payload)
 
     report_dir = customer_report_dir(safe_customer, latest_date)
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -1209,10 +1251,13 @@ def analyze_and_generate_report(
     docx_path = report_dir / f"{stem}.docx"
 
     write_json_atomic(json_path, analysis_payload)
-    md_path.write_text(_render_markdown_summary(analysis_payload), encoding="utf-8")
+    md_path.write_text(report_layout.render_markdown_with_layout(analysis_payload), encoding="utf-8")
 
-    from app.services.report_generator import generate_word_report
-    generate_word_report(analysis_payload, docx_path)
+    docx_rel = ""
+    if generate_docx:
+        from app.services.report_generator import generate_word_report
+        generate_word_report(analysis_payload, docx_path)
+        docx_rel = f"{latest_date}/{docx_path.name}"
 
     return {
         "customer_name": safe_customer,
@@ -1220,12 +1265,13 @@ def analyze_and_generate_report(
         "time_folder": latest_time,
         "merged_batches": merged_labels,
         "title": title,
-        "overall_status": overall_status,
-        "stats": stats,
-        "executive_summary": executive_summary,
+        "overall_status": analysis_payload["overall_status"],
+        "stats": analysis_payload["stats"],
+        "executive_summary": analysis_payload["executive_summary"],
         "generated_at": generated_at,
+        "archived": False,
         "report_dir": f"data/{safe_customer}/report/{latest_date}",
-        "docx_file": f"{latest_date}/{docx_path.name}",
+        "docx_file": docx_rel,
         "md_file": f"{latest_date}/{md_path.name}",
         "json_file": f"{latest_date}/{json_path.name}",
     }
@@ -1431,18 +1477,17 @@ def _render_markdown_summary(data: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def list_reports(customer_name: str) -> list[dict[str, Any]]:
-    safe_customer = sanitize_segment(customer_name, "客户名称")
-    base = customer_report_dir(safe_customer)
-    if not base.exists():
-        return []
+def _collect_reports_from_root(safe_customer: str, root: Path, prefix: str = "", archived: bool = False) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    for date_dir in sorted(base.iterdir(), reverse=True):
-        if not date_dir.is_dir():
+    if not root.exists():
+        return items
+    for date_dir in sorted(root.iterdir(), reverse=True):
+        if not date_dir.is_dir() or date_dir.name == "archive":
             continue
         for jpath in sorted(date_dir.glob("*.json"), reverse=True):
             meta = read_json(jpath, {}) or {}
             stem = jpath.stem
+            rel_dir = f"{prefix}{date_dir.name}"
             docx_path = date_dir / f"{stem}.docx"
             md_path = date_dir / f"{stem}.md"
             items.append({
@@ -1450,6 +1495,7 @@ def list_reports(customer_name: str) -> list[dict[str, Any]]:
                 "date_str": date_dir.name,
                 "time_folder": meta.get("time_folder", ""),
                 "merged_batches": meta.get("merged_batches", []),
+                "source": meta.get("source", ""),
                 "title": meta.get("title", stem),
                 "overall_status": meta.get("overall_status", ""),
                 "stats": meta.get("stats", {}),
@@ -1458,12 +1504,319 @@ def list_reports(customer_name: str) -> list[dict[str, Any]]:
                 "ai_polished": bool(meta.get("ai_polished", False)),
                 "ai_model_info": meta.get("ai_model_info", ""),
                 "polished_at": meta.get("polished_at", ""),
-                "report_dir": f"data/{safe_customer}/report/{date_dir.name}",
-                "docx_file": f"{date_dir.name}/{docx_path.name}" if docx_path.exists() else "",
-                "md_file": f"{date_dir.name}/{md_path.name}" if md_path.exists() else "",
-                "json_file": f"{date_dir.name}/{jpath.name}",
+                "preset_id": (meta.get("layout") or {}).get("preset_id", "standard"),
+                "archived": archived,
+                "report_dir": f"data/{safe_customer}/report/{rel_dir}",
+                "docx_file": f"{rel_dir}/{docx_path.name}",
+                "docx_generated": docx_path.exists(),
+                "md_file": f"{rel_dir}/{md_path.name}" if md_path.exists() else "",
+                "json_file": f"{rel_dir}/{jpath.name}",
             })
     return items
+
+
+def list_reports(customer_name: str, include_archived: bool = False) -> list[dict[str, Any]]:
+    safe_customer = sanitize_segment(customer_name, "客户名称")
+    base = customer_report_dir(safe_customer)
+    items = _collect_reports_from_root(safe_customer, base, prefix="", archived=False)
+    if include_archived:
+        items.extend(_collect_reports_from_root(safe_customer, customer_report_archive_dir(safe_customer), prefix="archive/", archived=True))
+    return items
+
+
+def get_report_detail(customer_name: str, rel_path: str) -> dict[str, Any]:
+    """Return normalized full report JSON payload + rendered Markdown for Layout Studio."""
+    safe_customer = sanitize_segment(customer_name, "客户名称")
+    target = resolve_report_file(safe_customer, rel_path)
+    json_path = target.parent / f"{target.stem}.json"
+    if not json_path.is_file():
+        raise FileNotFoundError("未找到对应的报告 JSON 数据文件")
+    data = read_json(json_path, None)
+    if not isinstance(data, dict):
+        raise ValueError("报告数据格式无效")
+    report_layout.ensure_report_ids_and_recompute(data)
+    md_content = report_layout.render_markdown_with_layout(data)
+    rel_dir = target.parent.relative_to(customer_report_dir(safe_customer).resolve()).as_posix()
+    docx_path = target.parent / f"{target.stem}.docx"
+    md_path = target.parent / f"{target.stem}.md"
+    return {
+        "customer_name": safe_customer,
+        "json_file": f"{rel_dir}/{json_path.name}",
+        "md_file": f"{rel_dir}/{md_path.name}" if md_path.exists() else f"{rel_dir}/{target.stem}.md",
+        "docx_file": f"{rel_dir}/{docx_path.name}" if docx_path.exists() else f"{rel_dir}/{target.stem}.docx",
+        "data": data,
+        "markdown": md_content,
+    }
+
+
+def ensure_report_docx(customer_name: str, rel_path: str) -> Path:
+    """Render Word (.docx) on demand from report JSON + current MD layout configuration."""
+    safe_customer = sanitize_segment(customer_name, "客户名称")
+    base = customer_report_dir(safe_customer).resolve()
+    parts = [p for p in str(rel_path or "").replace("\\", "/").split("/") if p]
+    if not parts:
+        raise ValueError("报告路径不能为空")
+    target = safe_resolve(base, *parts).resolve()
+    json_path = target.parent / f"{target.stem}.json"
+    docx_path = target.parent / f"{target.stem}.docx"
+    if not json_path.is_file():
+        if docx_path.is_file():
+            return docx_path
+        raise FileNotFoundError("未找到对应的报告 JSON 数据文件")
+    data = read_json(json_path, None)
+    if not isinstance(data, dict):
+        raise ValueError("报告数据格式无效")
+    report_layout.ensure_report_ids_and_recompute(data)
+    from app.services.report_generator import generate_word_report
+    generate_word_report(data, docx_path)
+    return docx_path
+
+
+def save_report_layout_and_content(
+    customer_name: str,
+    rel_path: str,
+    *,
+    title: str | None = None,
+    inspector_name: str | None = None,
+    reviewer_name: str | None = None,
+    org_name: str | None = None,
+    executive_summary: str | None = None,
+    overview_paragraphs: list[str] | None = None,
+    layout: dict[str, Any] | None = None,
+    anomalies_updates: list[dict[str, Any]] | None = None,
+    recommendation_items: list[dict[str, Any]] | None = None,
+    actor: str = "admin",
+    generate_docx: bool = True,
+) -> dict[str, Any]:
+    safe_customer = sanitize_segment(customer_name, "客户名称")
+    target = resolve_report_file(safe_customer, rel_path)
+    parent = target.parent
+    stem = target.stem
+    json_path = parent / f"{stem}.json"
+    if not json_path.is_file():
+        raise FileNotFoundError("未找到对应的报告 JSON 数据文件")
+    data = read_json(json_path, None)
+    if not isinstance(data, dict):
+        raise ValueError("报告数据格式无效")
+
+    report_layout.ensure_report_ids_and_recompute(data)
+
+    if title is not None and title.strip():
+        data["title"] = title.strip()
+    if inspector_name is not None:
+        data["inspector_name"] = inspector_name.strip()
+    if reviewer_name is not None:
+        data["reviewer_name"] = reviewer_name.strip()
+    if org_name is not None and org_name.strip():
+        data["org_name"] = org_name.strip()
+    if overview_paragraphs is not None:
+        cleaned_p = [str(p).strip() for p in overview_paragraphs if str(p).strip()]
+        if cleaned_p:
+            data["overview_paragraphs"] = cleaned_p
+            data["executive_summary"] = "".join(cleaned_p)
+    elif executive_summary is not None:
+        es = executive_summary.strip()
+        data["executive_summary"] = es
+        data["overview_paragraphs"] = [p.strip() for p in es.splitlines() if p.strip()] or ([es] if es else [])
+    if layout is not None:
+        data["layout"] = report_layout.normalize_layout(layout)
+
+    if anomalies_updates is not None:
+        patch_map = {str(x.get("id")): x for x in anomalies_updates if isinstance(x, dict) and x.get("id")}
+        for a in data.get("anomalies") or []:
+            patch = patch_map.get(str(a.get("id")))
+            if not patch:
+                continue
+            if "ignored" in patch:
+                ig = bool(patch["ignored"])
+                a["ignored"] = ig
+                if ig:
+                    it = str(patch.get("ignore_type") or "ignored")
+                    a["ignore_type"] = it if it in {"false_positive", "ignored"} else "ignored"
+                    a["ignore_reason"] = str(patch.get("ignore_reason") or "").strip()
+                    a["ignored_by"] = actor
+                    a["ignored_at"] = now_iso()
+                else:
+                    a["ignore_type"] = ""
+                    a["ignore_reason"] = ""
+                    a["ignored_by"] = ""
+                    a["ignored_at"] = ""
+                    a["rule_id"] = ""
+
+    if recommendation_items is not None:
+        data["recommendation_items"] = recommendation_items
+
+    report_layout.ensure_report_ids_and_recompute(data)
+    md_text = report_layout.render_markdown_with_layout(data)
+
+    md_path = parent / f"{stem}.md"
+    docx_path = parent / f"{stem}.docx"
+    write_json_atomic(json_path, data, backup=True)
+    md_path.write_text(md_text, encoding="utf-8")
+
+    rel_dir = parent.relative_to(customer_report_dir(safe_customer).resolve()).as_posix()
+    docx_rel = ""
+    if generate_docx:
+        from app.services.report_generator import generate_word_report
+        generate_word_report(data, docx_path)
+        docx_rel = f"{rel_dir}/{docx_path.name}"
+    elif docx_path.exists():
+        from app.services.report_generator import generate_word_report
+        generate_word_report(data, docx_path)
+        docx_rel = f"{rel_dir}/{docx_path.name}"
+
+    return {
+        "customer_name": safe_customer,
+        "date_str": parent.name,
+        "json_file": f"{rel_dir}/{json_path.name}",
+        "md_file": f"{rel_dir}/{md_path.name}",
+        "docx_file": docx_rel or f"{rel_dir}/{docx_path.name}",
+        "data": data,
+        "markdown": md_text,
+    }
+
+
+def create_manual_healthy_report(
+    customer_name: str,
+    *,
+    inspector_name: str = "",
+    report_title: str = "",
+    inspection_date: str = "",
+) -> dict[str, Any]:
+    """Create an all-healthy persisted report bundle (JSON/MD/DOCX) ready for MD Layout Studio."""
+    from app.services.report_generator import _MANUAL_CHECKLIST_BY_TYPE, generate_word_report
+
+    safe_customer = sanitize_segment(customer_name, "客户名称")
+    devices = list_devices(safe_customer)
+    settings = load_settings()
+    now = datetime.now()
+    date_str = (inspection_date or "").strip()[:10] or now.strftime("%Y-%m-%d")
+    time_folder = now.strftime("%H-%M-%S")
+    title = (report_title or "").strip() or f"{safe_customer} 机房设备巡检报告"
+    inspector = (inspector_name or "").strip() or settings.default_inspector_name
+
+    type_counts: dict[str, int] = {}
+    device_analyses: list[dict[str, Any]] = []
+    for idx, d in enumerate(devices, start=1):
+        dt = str(d.get("device_type") or "other")
+        dt_lbl = DEVICE_TYPE_LABELS.get(dt, "其他设备")
+        type_counts[dt_lbl] = type_counts.get(dt_lbl, 0) + 1
+        checklist = _MANUAL_CHECKLIST_BY_TYPE.get(dt, _MANUAL_CHECKLIST_BY_TYPE["other"])
+        check_items = [
+            {
+                "key": f"manual_{i}",
+                "title": nm,
+                "content": desc,
+                "status": "healthy",
+                "status_label": "通过",
+                "issue_text": "-",
+                "suggest_text": "-",
+            }
+            for i, (nm, desc) in enumerate(checklist, start=1)
+        ]
+        asset = d.get("asset_info") if isinstance(d.get("asset_info"), dict) else {}
+        device_analyses.append({
+            "device_id": str(d.get("id") or f"m_{idx}"),
+            "device_name": str(d.get("name") or f"设备-{idx}"),
+            "ip": str(d.get("bmc_ip") or d.get("ip") or ""),
+            "bmc_ip": str(d.get("bmc_ip") or ""),
+            "device_type": dt,
+            "device_type_label": dt_lbl,
+            "vendor": str(d.get("vendor") or "通用"),
+            "model": str(d.get("model") or asset.get("model") or ""),
+            "serial_number": str(d.get("serial_number") or asset.get("serial_number") or ""),
+            "location": str(d.get("location") or ""),
+            "run_status": "success",
+            "run_error": "",
+            "health_status": "healthy",
+            "orig_health_status": "healthy",
+            "health_label": "正常",
+            "list_status": "正常",
+            "summary": "全部检查项均正常。",
+            "hardware_info": {
+                "hostname": str(asset.get("hostname") or ""),
+                "bios_version": str(asset.get("bios_version") or ""),
+                "bmc_version": str(asset.get("bmc_version") or ""),
+                "power_state": str(asset.get("power_state") or "On"),
+                "power_watts": "-",
+                "cpu_summary": str(asset.get("cpu_summary") or "-"),
+                "memory_summary": str(asset.get("memory_summary") or "-"),
+                "raid_summary": "-",
+                "disk_summary": str(asset.get("disk_summary") or "-"),
+            },
+            "pools": [],
+            "drives": [],
+            "check_items": check_items,
+            "findings": [],
+            "info_findings": [],
+            "recommendations": [],
+        })
+
+    breakdown = "、".join(f"{k} {v} 台" for k, v in type_counts.items())
+    total = len(device_analyses)
+    summary_text = (
+        f"本次于 {date_str} 对「{safe_customer}」机房的 {total} 台设备（{breakdown}）开展了例行健康巡检，全部设备运行状态正常，未发现硬件故障或异常告警。"
+        if total
+        else f"本次于 {date_str} 对「{safe_customer}」机房设备开展了例行健康巡检，全部设备运行状态正常，未发现硬件故障或异常告警。"
+    )
+    recs = ["各设备运行状态正常，建议保持常规巡检周期并持续关注硬件健康与固件版本。"]
+
+    payload: dict[str, Any] = {
+        "title": title,
+        "source": "manual_template",
+        "org_name": settings.org_name,
+        "customer_name": safe_customer,
+        "inspection_date": date_str,
+        "inspection_date_display": date_str,
+        "inspection_time": time_folder.replace("-", ":"),
+        "time_folder": time_folder,
+        "merged_batches": [],
+        "log_dir": "",
+        "inspector_name": inspector,
+        "reviewer_name": "",
+        "generated_at": now_iso(),
+        "overall_status": "整体运行正常",
+        "executive_summary": summary_text,
+        "overview_paragraphs": [summary_text],
+        "overall_recommendations": recs,
+        "recommendation_items": [{"id": "r_1", "text": recs[0], "ignored": False}],
+        "stats": {},
+        "type_counts": type_counts,
+        "category_stats": [],
+        "matrix_categories": [],
+        "anomalies": [],
+        "info_findings": [],
+        "devices": device_analyses,
+        "layout": report_layout.default_layout(),
+    }
+    report_layout.ensure_report_ids_and_recompute(payload)
+
+    report_dir = customer_report_dir(safe_customer, date_str)
+    report_dir.mkdir(parents=True, exist_ok=True)
+    stem = f"{safe_customer}_健康巡检模版_{date_str}_{time_folder}"
+    json_path = report_dir / f"{stem}.json"
+    md_path = report_dir / f"{stem}.md"
+    docx_path = report_dir / f"{stem}.docx"
+
+    write_json_atomic(json_path, payload)
+    md_text = report_layout.render_markdown_with_layout(payload)
+    md_path.write_text(md_text, encoding="utf-8")
+
+    return {
+        "customer_name": safe_customer,
+        "date_str": date_str,
+        "time_folder": time_folder,
+        "source": "manual_template",
+        "title": title,
+        "overall_status": payload["overall_status"],
+        "stats": payload["stats"],
+        "executive_summary": payload["executive_summary"],
+        "generated_at": payload["generated_at"],
+        "report_dir": f"data/{safe_customer}/report/{date_str}",
+        "docx_file": f"{date_str}/{docx_path.name}",
+        "md_file": f"{date_str}/{md_path.name}",
+        "json_file": f"{date_str}/{json_path.name}",
+    }
 
 
 def resolve_report_file(customer_name: str, rel_path: str) -> Path:
@@ -1526,6 +1879,7 @@ def polish_existing_report(customer_name: str, rel_path: str, custom_prompt: str
         cleaned_recs = [str(x).strip() for x in ai_res["overall_recommendations"] if str(x).strip()]
         if cleaned_recs:
             data["overall_recommendations"] = cleaned_recs
+            data["recommendation_items"] = [{"id": f"r_{i+1}", "text": t, "ignored": False} for i, t in enumerate(cleaned_recs)]
 
     ai_dev_map = {
         str(item.get("device_id")): item
@@ -1553,14 +1907,17 @@ def polish_existing_report(customer_name: str, rel_path: str, custom_prompt: str
     data["ai_model_info"] = ai_note
     data["polished_at"] = now_iso()
 
+    report_layout.ensure_report_ids_and_recompute(data)
     md_path = parent / f"{stem}.md"
     docx_path = parent / f"{stem}.docx"
     write_json_atomic(json_path, data, backup=True)
-    md_path.write_text(_render_markdown_summary(data), encoding="utf-8")
+    md_path.write_text(report_layout.render_markdown_with_layout(data), encoding="utf-8")
 
-    from app.services.report_generator import generate_word_report
-    generate_word_report(data, docx_path)
+    if docx_path.exists():
+        from app.services.report_generator import generate_word_report
+        generate_word_report(data, docx_path)
 
+    rel_dir = parent.relative_to(customer_report_dir(safe_customer).resolve()).as_posix()
     return {
         "customer_name": safe_customer,
         "date_str": parent.name,
@@ -1569,9 +1926,10 @@ def polish_existing_report(customer_name: str, rel_path: str, custom_prompt: str
         "ai_polished": True,
         "ai_model_info": ai_note,
         "polished_at": data["polished_at"],
-        "docx_file": f"{parent.name}/{docx_path.name}",
-        "md_file": f"{parent.name}/{md_path.name}",
-        "json_file": f"{parent.name}/{json_path.name}",
+        "docx_file": f"{rel_dir}/{docx_path.name}",
+        "docx_generated": docx_path.exists(),
+        "md_file": f"{rel_dir}/{md_path.name}",
+        "json_file": f"{rel_dir}/{json_path.name}",
     }
 
 

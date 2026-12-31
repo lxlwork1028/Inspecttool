@@ -45,10 +45,10 @@ def get_job(job_id: str, request: Request):
 
 
 @router.get("/api/customers/{customer_name}/logs")
-def list_logs(customer_name: str, request: Request):
+def list_logs(customer_name: str, request: Request, include_archived: bool = Query(False)):
     auth.require_customer_access(request, customer_name)
     try:
-        runs = inspector.list_inspection_runs(customer_name)
+        runs = inspector.list_inspection_runs(customer_name, include_archived=include_archived)
         return {"customer_name": customer_name, "log_root": f"log/{customer_name}/", "runs": runs}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

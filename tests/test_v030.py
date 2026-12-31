@@ -72,7 +72,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     auth.ensure_users_initialized()
     tool_registry.ensure_default_presets(overwrite=True)
     excel_service.generate_device_template()
-    report_generator.generate_word_template()
     return tmp_path
 
 
@@ -238,7 +237,7 @@ def test_connectivity_check_and_backfill(isolated_env: Path, monkeypatch: pytest
 def test_multibatch_merge_and_markdown_preview(isolated_env: Path):
     client = _make_admin_client()
     storage.create_customer("合并客户")
-    b1 = config.customer_log_dir("合并客户", "2026-11-10", "09-00-00")
+    b1 = config.customer_log_dir("合并客户", "2026-12-10", "09-00-00")
     b2 = config.customer_log_dir("合并客户", "2026-12-20", "14-00-00")
     b1.mkdir(parents=True)
     b2.mkdir(parents=True)
@@ -287,7 +286,7 @@ def test_multibatch_merge_and_markdown_preview(isolated_env: Path):
         "customer_name": "合并客户",
         "batches": [
             {"date_str": "2026-12-20", "time_str": "14-00-00"},
-            {"date_str": "2026-11-10", "time_str": "09-00-00"},
+            {"date_str": "2026-12-10", "time_str": "09-00-00"},
         ],
         "use_ai": False,
     })
@@ -306,12 +305,12 @@ def test_multibatch_merge_and_markdown_preview(isolated_env: Path):
     assert "HDD-Bay0" in md
 
     # Delivery Word uses date range only (no HH:MM:SS, no merge footnote, no matrix legend)
-    docx_path = analyzer.resolve_report_file("合并客户", rep["docx_file"])
+    docx_path = analyzer.ensure_report_docx("合并客户", rep["json_file"])
     doc = Document(str(docx_path))
     txt = "\n".join(p.text for p in doc.paragraphs) + "\n" + "\n".join(
         c.text for t in doc.tables for row in t.rows for c in row.cells
     )
-    assert "2026-11-10 至 2026-12-20" in txt
+    assert "2026-12-10 至 2026-12-20" in txt
     assert "14:00:00" not in txt
     assert "说明：通过=正常" not in txt
     assert "合并生成，重复设备" not in txt
@@ -370,13 +369,13 @@ def test_muse_fixes_core_guards(isolated_env: Path, monkeypatch: pytest.MonkeyPa
     assert any("99999" in w for w in warns)
     assert any("999.999.999.999" in w for w in warns)
 
-    # L9: Word template upload rejects fake non-docx file
+    # L9: Word template upload endpoint removed in v0.4.0 (404); Excel template endpoint intact
     client = _make_admin_client()
     r_bad_docx = client.post(
         "/api/templates/report-word",
         files={"file": ("fake.docx", b"not a real zip archive" * 10, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
     )
-    assert r_bad_docx.status_code == 400
+    assert r_bad_docx.status_code in (404, 405)
 
     # L14: Pydantic bounds on DeviceUpdate ports & ScanRequest ports
     with pytest.raises(ValidationError):
@@ -467,7 +466,7 @@ def test_storage_api_guardrails_pools_and_report_polish(isolated_env: Path, monk
     rep = r_rep.json()["report"]
     md = client.get("/api/customers/存储客户/reports/content", params={"path": rep["md_file"]}).json()["content"]
     assert "存储池 / RAID 组明细" in md and "Pool-Core-01" in md and "86.0%" in md
-    doc = Document(str(analyzer.resolve_report_file("存储客户", rep["docx_file"])))
+    doc = Document(str(analyzer.ensure_report_docx("存储客户", rep["json_file"])))
     full_docx = "\n".join(p.text for p in doc.paragraphs) + "\n" + "\n".join(
         c.text for t in doc.tables for row in t.rows for c in row.cells
     )
@@ -513,7 +512,7 @@ def test_storage_api_guardrails_pools_and_report_polish(isolated_env: Path, monk
     assert rep_json["devices"][0]["health_status"] == "critical"
     md_after = client.get("/api/customers/存储客户/reports/content", params={"path": rep["md_file"]}).json()["content"]
     assert "润色后的总结" in md_after
-    doc_after = Document(str(analyzer.resolve_report_file("存储客户", rep["docx_file"])))
+    doc_after = Document(str(analyzer.ensure_report_docx("存储客户", rep["json_file"])))
     assert "润色后的总结" in "\n".join(p.text for p in doc_after.paragraphs)
 
     # 4. Also verify api_password is encrypted on disk

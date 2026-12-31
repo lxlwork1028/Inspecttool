@@ -1845,6 +1845,7 @@ def import_bundles_to_run(
             time_str=time_str,
             use_ai=use_ai,
             inspector_name=inspector_name,
+            generate_docx=False,
         )
 
     return {

@@ -19,9 +19,8 @@ from app.models import (
     DiagImportLocalRequest,
     DiagOOBCollectRequest,
     DiagSwitchCollectRequest,
-    PortableKitExportRequest,
 )
-from app.services import auth, bundle_analyzer, diag_collect, portable_packager
+from app.services import auth, bundle_analyzer, diag_collect
 
 router = APIRouter(tags=["diag"])
 
@@ -295,40 +294,3 @@ def get_diag_job(job_id: str, request: Request):
     if not auth.can_access_customer(user, job.get("customer_name", "")):
         raise HTTPException(status_code=403, detail="无权查看该客户任务")
     return {"job": job}
-
-
-@router.get("/api/diag/portable-runtime")
-def get_portable_runtime_info(request: Request):
-    auth.require_user(request)
-    return portable_packager.get_runtime_status()
-
-
-@router.post("/api/diag/export-portable-kit")
-def export_portable_kit(payload: PortableKitExportRequest, request: Request):
-    auth.require_customer_access(request, payload.customer_name)
-    auth.require_perm(request, "can_inspect")
-    try:
-        fmt = payload.archive_format or ("zip" if payload.platform == "windows" else "tar.gz")
-        fname, data, media = portable_packager.build_portable_kit(
-            customer_name=payload.customer_name,
-            device_ids=payload.device_ids,
-            protocols=list(payload.protocols) if payload.protocols else None,
-            tool_overrides=payload.tool_overrides,
-            platform=payload.platform,
-            include_passwords=payload.include_passwords,
-            include_python_runtime=payload.include_python_runtime,
-            archive_format=fmt,
-            concurrency=payload.concurrency,
-            timeout=payload.timeout,
-        )
-        return Response(
-            content=data,
-            media_type=media,
-            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(fname)}"},
-        )
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=safe_error_detail("导出离线巡检包失败", exc))

@@ -1,18 +1,50 @@
-"""Application settings, AI connection test, runtime diagnostics, and metadata API."""
+"""Application settings, branding (logo & title), AI connection test, and metadata API."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse
 
 from app import __version__, config
 from app.models import AppSettings, VENDOR_OPTIONS
-from app.services import analyzer, auth, security, storage
+from app.services import analyzer, auth, offline_tools, security, storage
 from app.services.protocols.ipmi_client import ipmi_backend_status
 
-router = APIRouter(prefix="/api/settings", tags=["settings"])
+router = APIRouter(tags=["settings"])
+
+_LOGO_MEDIA = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
-@router.get("")
+@router.get("/api/brand")
+def get_brand_public():
+    """Public endpoint so login/setup overlay can render custom tool name and logo."""
+    return {
+        **offline_tools.brand_info(),
+        "version": __version__,
+        "author": config.APP_AUTHOR,
+        "copyright": config.APP_COPYRIGHT,
+    }
+
+
+@router.get("/api/brand/logo")
+def get_brand_logo():
+    logo_path = config.get_brand_logo_path()
+    if not logo_path or not logo_path.is_file():
+        raise HTTPException(status_code=404, detail="未设置自定义 LOGO")
+    media = _LOGO_MEDIA.get(logo_path.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        path=str(logo_path),
+        media_type=media,
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+@router.get("/api/settings")
 def get_settings(request: Request):
     auth.require_user(request)
     cfg = storage.load_settings()
@@ -25,6 +57,7 @@ def get_settings(request: Request):
         "version": __version__,
         "author": config.APP_AUTHOR,
         "copyright": config.APP_COPYRIGHT,
+        "brand": offline_tools.brand_info(),
         "key_source": security.key_source_info(),
         "settings": data,
         "ipmi_status": ipmi_backend_status(cfg.ipmitool_path),
@@ -32,7 +65,7 @@ def get_settings(request: Request):
     }
 
 
-@router.put("")
+@router.put("/api/settings")
 def update_settings(payload: AppSettings, request: Request):
     auth.require_perm(request, "can_manage_settings")
     existing = storage.load_settings()
@@ -46,12 +79,31 @@ def update_settings(payload: AppSettings, request: Request):
     data["ai"]["api_key"] = ""
     return {
         "ok": True,
+        "brand": offline_tools.brand_info(),
         "settings": data,
         "ipmi_status": ipmi_backend_status(saved.ipmitool_path),
     }
 
 
-@router.post("/ai/test")
+@router.post("/api/settings/logo")
+async def upload_brand_logo(request: Request, file: UploadFile = File(...)):
+    auth.require_perm(request, "can_manage_settings")
+    content = await file.read(2 * 1024 * 1024 + 1)
+    try:
+        res = offline_tools.save_brand_logo(content)
+        return {**res, "brand": offline_tools.brand_info()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.delete("/api/settings/logo")
+def reset_brand_logo(request: Request):
+    auth.require_perm(request, "can_manage_settings")
+    config.remove_brand_logo()
+    return {"ok": True, "brand": offline_tools.brand_info()}
+
+
+@router.post("/api/settings/ai/test")
 def test_ai(request: Request):
     auth.require_perm(request, "can_manage_settings")
     try:
@@ -62,7 +114,7 @@ def test_ai(request: Request):
         raise HTTPException(status_code=502, detail=f"连接测试失败：{exc}")
 
 
-@router.get("/health")
+@router.get("/api/settings/health")
 def health():
     return {
         "status": "ok",

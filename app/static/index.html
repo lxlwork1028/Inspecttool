@@ -4,14 +4,14 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>机房设备巡检工具 · InspectTool</title>
-  <link rel="stylesheet" href="/static/styles.css?v=0.3.0" />
+  <link rel="stylesheet" href="/static/styles.css?v=0.4.0" />
 </head>
 <body>
   <!-- Auth Overlay (Login / First-Time Admin Setup) -->
   <div id="auth-overlay" class="auth-overlay hidden" role="dialog" aria-modal="true">
     <div class="auth-card">
       <div class="auth-brand">
-        <div class="brand-logo" aria-hidden="true">
+        <div class="brand-logo" id="auth-brand-logo" aria-hidden="true">
           <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
             <rect x="3" y="4" width="22" height="6" rx="1.6" stroke="currentColor" stroke-width="2"/>
             <rect x="3" y="12" width="22" height="6" rx="1.6" stroke="currentColor" stroke-width="2"/>
@@ -27,7 +27,7 @@
       </div>
       <div id="auth-form-host"></div>
       <div class="auth-meta">
-        <span id="auth-version-meta">v0.3.0</span> · 作者 <span id="auth-author-meta">lxlwork1028</span>
+        <span id="auth-version-meta">v0.4.0</span> · 作者 <span id="auth-author-meta">lxlwork1028</span>
         <div id="auth-copyright-meta">© 2026 lxlwork1028. All Rights Reserved.</div>
       </div>
     </div>
@@ -37,7 +37,7 @@
     <!-- Left Sidebar -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo" aria-hidden="true">
+        <div class="brand-logo" id="sidebar-brand-logo" aria-hidden="true">
           <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
             <rect x="3" y="4" width="22" height="6" rx="1.6" stroke="currentColor" stroke-width="2"/>
             <rect x="3" y="12" width="22" height="6" rx="1.6" stroke="currentColor" stroke-width="2"/>
@@ -46,9 +46,9 @@
             <circle cx="7.5" cy="15" r="1.2" fill="#60A5FA"/>
           </svg>
         </div>
-        <div>
-          <div class="brand-title">InspectTool</div>
-          <div class="brand-sub">机房设备巡检平台</div>
+        <div style="min-width:0">
+          <div class="brand-title" id="sidebar-brand-title">InspectTool</div>
+          <div class="brand-sub" id="sidebar-brand-sub">机房设备巡检平台</div>
         </div>
       </div>
 
@@ -56,6 +56,10 @@
         <button class="nav-item active" data-view="dashboard">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span>总览仪表盘</span>
+        </button>
+        <button class="nav-item" data-view="customers">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 9h1M14 9h1M9 13h1M14 13h1M10 21v-4h4v4"/></svg>
+          <span>客户管理</span>
         </button>
         <button class="nav-item" data-view="devices">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="6" rx="1.5"/><rect x="2" y="11" width="20" height="6" rx="1.5"/><path d="M6 6h.01M6 14h.01M8 21h8M12 17v4"/></svg>
@@ -81,6 +85,10 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18 20V10M12 20V4M6 20v-6"/></svg>
           <span>巡检报告</span>
         </button>
+        <button class="nav-item" data-view="offline_tools">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>离线巡检工具</span>
+        </button>
         <div class="nav-divider"></div>
         <button class="nav-item hidden" data-view="users" id="nav-users">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
@@ -88,7 +96,7 @@
         </button>
         <button class="nav-item" data-view="settings">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          <span>系统与模版设置</span>
+          <span>系统设置</span>
         </button>
         <button class="nav-item" data-view="help">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
@@ -98,7 +106,7 @@
 
       <div class="sidebar-footer-stack">
         <div class="sidebar-about">
-          <div>版本 <span id="version-badge" class="mono">v0.3.0</span> · 作者 <span id="footer-author">lxlwork1028</span></div>
+          <div>版本 <span id="version-badge" class="mono">v0.4.0</span> · 作者 <span id="footer-author">lxlwork1028</span></div>
           <div id="footer-copyright">© 2026 lxlwork1028. All Rights Reserved.</div>
           <div>仅供授权运维巡检使用</div>
         </div>
@@ -152,6 +160,7 @@
   <!-- Toast Host -->
   <div id="toast-root" class="toast-root"></div>
 
-  <script src="/static/app.js?v=0.3.0"></script>
+  <script src="/static/app.js?v=0.4.0"></script>
+  <script src="/static/studio.js?v=0.4.0"></script>
 </body>
 </html>

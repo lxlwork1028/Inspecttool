@@ -4,9 +4,8 @@ Layout inside zip:
   InspectTool-v<VERSION>-windows-x64-portable/
     runtime/python/           # Relocatable CPython 3.12 + all dependencies in Lib/site-packages
     app/                      # Backend & offline frontend source
-    docs/                     # HELP.md & INSTALL.md
-    portable/                 # portable_inspector.py
-    templates/                # Excel & Word templates
+    docs/                     # HELP.md, INSTALL.md & API_REFERENCE.md
+    templates/                # Excel device import template
     data/.gitkeep             # Clean empty data dir (never bundles customer secrets/logs)
     data/inspect/tools/.gitkeep
     launcher.py
@@ -187,11 +186,11 @@ def main() -> int:
             src = BASE_DIR / fname
             if src.is_file():
                 shutil.copy2(src, pkg_dir / fname)
-        for dname in ("app", "templates", "portable"):
+        for dname in ("app", "templates"):
             src = BASE_DIR / dname
             if src.is_dir():
                 _copy_filtered_tree(src, pkg_dir / dname)
-        for doc_name in ("HELP.md", "INSTALL.md", "log_formats.md"):
+        for doc_name in ("HELP.md", "INSTALL.md", "API_REFERENCE.md", "log_formats.md"):
             src = BASE_DIR / "docs" / doc_name
             if src.is_file():
                 (pkg_dir / "docs").mkdir(parents=True, exist_ok=True)

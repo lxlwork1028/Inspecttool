@@ -71,13 +71,11 @@ fi
 "$PY" -c "
 import fastapi, uvicorn, pydantic, httpx, paramiko, pyghmi, openpyxl, docx, matplotlib, bcrypt, cryptography
 from app.config import ensure_base_dirs
-from app.services import tool_registry, excel_service, report_generator
+from app.services import tool_registry, excel_service
 ensure_base_dirs()
 tool_registry.ensure_default_presets(overwrite=False)
 if not excel_service.EXCEL_TEMPLATE_FILE.exists():
     excel_service.generate_device_template()
-if not report_generator.WORD_TEMPLATE_FILE.exists():
-    report_generator.generate_word_template()
 print('      依赖校验通过，预设指令集与模版已就绪')
 "
 

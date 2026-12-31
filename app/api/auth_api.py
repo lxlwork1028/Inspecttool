@@ -149,16 +149,30 @@ def delete_user_api(username: str, request: Request):
 
 
 @router.get("/api/help")
-def get_help_doc(request: Request):
+def get_help_doc(request: Request, doc: str = "help"):
     auth.require_user(request)
-    content = ""
-    if config.HELP_DOC_FILE.exists():
-        content = config.HELP_DOC_FILE.read_text(encoding="utf-8")
+    if doc == "api":
+        target = config.API_REFERENCE_DOC_FILE
+        fallback = "# Redfish 与存储 API 文档手册\n\n暂未找到 docs/API_REFERENCE.md 文件。"
     else:
-        content = "# 帮助文档\n\n暂未找到 docs/HELP.md 文件。"
+        target = config.HELP_DOC_FILE
+        fallback = "# 帮助文档\n\n暂未找到 docs/HELP.md 文件。"
+    content = target.read_text(encoding="utf-8") if target.exists() else fallback
     return {
+        "doc": doc,
         "content": content,
         "version": __version__,
         "author": config.APP_AUTHOR,
         "copyright": config.APP_COPYRIGHT,
     }
+
+
+@router.get("/api/docs/api-reference")
+def get_api_reference_doc(request: Request):
+    auth.require_user(request)
+    content = (
+        config.API_REFERENCE_DOC_FILE.read_text(encoding="utf-8")
+        if config.API_REFERENCE_DOC_FILE.exists()
+        else "# Redfish 与存储 API 文档手册\n\n暂未找到 docs/API_REFERENCE.md 文件。"
+    )
+    return {"content": content}

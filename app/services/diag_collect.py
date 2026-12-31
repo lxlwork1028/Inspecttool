@@ -409,7 +409,7 @@ def start_oob_collect_job(
             if auto_analyze and job["succeeded"] > 0:
                 try:
                     from app.services.analyzer import analyze_and_generate_report
-                    rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name)
+                    rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name, generate_docx=False)
                 except Exception as exc:
                     _LOG.exception("Auto analysis failed for OOB job %s", job_id)
                     with _LOCK:
@@ -664,7 +664,7 @@ def start_switch_collect_job(
             if auto_analyze and job["succeeded"] > 0:
                 try:
                     from app.services.analyzer import analyze_and_generate_report
-                    rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name)
+                    rep = analyze_and_generate_report(safe_customer, date_str, time_str, use_ai=settings.ai.enabled, inspector_name=settings.default_inspector_name, generate_docx=False)
                 except Exception as exc:
                     _LOG.exception("Auto analysis failed for switch job %s", job_id)
                     with _LOCK:

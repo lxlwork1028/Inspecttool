@@ -13,7 +13,7 @@ VERSION = (BASE_DIR / "VERSION").read_text(encoding="utf-8").strip() if (BASE_DI
 FOLDER_NAME = f"inspecttool-ubuntu2204-offline-v{VERSION}"
 OUT_PATH = LINUX_DIR / f"{FOLDER_NAME}.tar.gz"
 
-EXEC_NAMES = {"install.sh", "start.sh", "stop.sh", "status.sh", "portable_inspector.py"}
+EXEC_NAMES = {"install.sh", "start.sh", "stop.sh", "status.sh"}
 SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache", ".venv", "venv", ".git", "log"}
 SKIP_SUFFIXES = {".pyc", ".pyo", ".tmp"}
 
@@ -91,10 +91,6 @@ def main() -> int:
         counts["templates"] = _add_tree(tf, BASE_DIR / "templates", "templates")
         counts["tools"] = _add_tree(tf, BASE_DIR / "data" / "inspect" / "tools", "data/inspect/tools")
         counts["docs"] = _add_tree(tf, BASE_DIR / "docs", "docs")
-        # Include portable_inspector.py only (exclude heavy Windows/Linux duplicate runtimes inside portable/runtime)
-        pi_py = BASE_DIR / "portable" / "portable_inspector.py"
-        if pi_py.is_file():
-            _add_file(tf, pi_py, "portable/portable_inspector.py", force_lf=True, mode=0o755)
 
         # 3. Offline Linux runtime, wheels, fonts, optional debs
         counts["runtime"] = _add_tree(tf, LINUX_DIR / "runtime", "runtime")

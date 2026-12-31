@@ -9,10 +9,21 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.api import auth_api, customers, devices, diag, inspections, reports, settings, templates_api, tools
-from app.config import EXCEL_TEMPLATE_FILE, STATIC_DIR, WORD_TEMPLATE_FILE, ensure_base_dirs
+from app.api import (
+    auth_api,
+    customers,
+    devices,
+    diag,
+    inspections,
+    offline_tools,
+    reports,
+    settings,
+    templates_api,
+    tools,
+)
+from app.config import EXCEL_TEMPLATE_FILE, STATIC_DIR, ensure_base_dirs
 from app.logging_setup import setup_logging
-from app.services import auth, excel_service, report_generator, storage, tool_registry
+from app.services import auth, excel_service, storage, tool_registry
 
 
 @asynccontextmanager
@@ -24,8 +35,10 @@ async def lifespan(_: FastAPI):
     tool_registry.ensure_default_presets(overwrite=False)
     if not EXCEL_TEMPLATE_FILE.exists():
         excel_service.generate_device_template(EXCEL_TEMPLATE_FILE)
-    if not WORD_TEMPLATE_FILE.exists():
-        report_generator.generate_word_template(WORD_TEMPLATE_FILE)
+    try:
+        storage.auto_archive_all_customers(days=30)
+    except Exception:
+        pass
     yield
 
 
@@ -44,6 +57,7 @@ app.include_router(templates_api.router)
 app.include_router(tools.router)
 app.include_router(inspections.router)
 app.include_router(diag.router)
+app.include_router(offline_tools.router)
 app.include_router(reports.router)
 
 # Static frontend assets (100% offline, zero external CDN dependencies)

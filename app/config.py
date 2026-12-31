@@ -19,11 +19,14 @@ DOCS_DIR = BASE_DIR / "docs"
 CUSTOMERS_FILE = SYSTEM_DATA_DIR / "customers.json"
 SETTINGS_FILE = SYSTEM_DATA_DIR / "settings.json"
 USERS_FILE = SYSTEM_DATA_DIR / "users.json"
+OFFLINE_TOOLS_FILE = SYSTEM_DATA_DIR / "offline_tools.json"
+REPORT_PRESETS_FILE = SYSTEM_DATA_DIR / "report_presets.json"
 MASTER_KEY_FILE = SYSTEM_DATA_DIR / ".master.key"
 INSTANCE_LOCK_FILE = SYSTEM_DATA_DIR / ".instance.lock"
 EXCEL_TEMPLATE_FILE = TEMPLATES_DIR / "device_import_template.xlsx"
-WORD_TEMPLATE_FILE = TEMPLATES_DIR / "inspection_report_template.docx"
 HELP_DOC_FILE = DOCS_DIR / "HELP.md"
+API_REFERENCE_DOC_FILE = DOCS_DIR / "API_REFERENCE.md"
+BRAND_LOGO_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp")
 
 APP_AUTHOR = "lxlwork1028"
 APP_COPYRIGHT = "© 2026 lxlwork1028. All Rights Reserved."
@@ -92,6 +95,18 @@ def customer_report_dir(customer_name: str, date_str: str | None = None) -> Path
     return base
 
 
+def customer_report_archive_dir(customer_name: str, date_str: str | None = None) -> Path:
+    base = customer_report_dir(customer_name) / "archive"
+    if date_str:
+        safe_date = sanitize_segment(date_str, "日期")
+        return safe_resolve(base, safe_date)
+    return base
+
+
+def customer_ignore_rules_file(customer_name: str) -> Path:
+    return customer_dir(customer_name) / "ignore_rules.json"
+
+
 def customer_log_dir(
     customer_name: str,
     date_str: str | None = None,
@@ -104,3 +119,36 @@ def customer_log_dir(
     if time_str:
         parts.append(sanitize_segment(time_str, "时间"))
     return safe_resolve(LOG_DIR, *parts)
+
+
+def customer_log_archive_dir(
+    customer_name: str,
+    date_str: str | None = None,
+    time_str: str | None = None,
+) -> Path:
+    safe_name = sanitize_segment(customer_name, "客户名称")
+    parts: list[str] = [safe_name, "_archive"]
+    if date_str:
+        parts.append(sanitize_segment(date_str, "日期"))
+    if time_str:
+        parts.append(sanitize_segment(time_str, "时间"))
+    return safe_resolve(LOG_DIR, *parts)
+
+
+def get_brand_logo_path() -> Path | None:
+    """Return active custom brand logo file path under data/_system/, if any."""
+    for ext in BRAND_LOGO_EXTENSIONS:
+        cand = SYSTEM_DATA_DIR / f"brand_logo{ext}"
+        if cand.is_file():
+            return cand
+    return None
+
+
+def remove_brand_logo() -> bool:
+    removed = False
+    for ext in BRAND_LOGO_EXTENSIONS:
+        cand = SYSTEM_DATA_DIR / f"brand_logo{ext}"
+        if cand.is_file():
+            cand.unlink()
+            removed = True
+    return removed

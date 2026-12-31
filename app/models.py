@@ -60,6 +60,8 @@ class CustomerCreate(BaseModel):
     description: str = Field("", max_length=400)
     contact: str = Field("", max_length=120)
     location: str = Field("", max_length=200)
+    maintenance_start: str = Field("", max_length=20)
+    maintenance_end: str = Field("", max_length=20)
 
 
 class CustomerUpdate(BaseModel):
@@ -67,6 +69,17 @@ class CustomerUpdate(BaseModel):
     description: str | None = Field(None, max_length=400)
     contact: str | None = Field(None, max_length=120)
     location: str | None = Field(None, max_length=200)
+    maintenance_start: str | None = Field(None, max_length=20)
+    maintenance_end: str | None = Field(None, max_length=20)
+
+
+class CustomerDeleteRequest(BaseModel):
+    admin_password: str = Field(..., min_length=1, max_length=128)
+    delete_logs: bool = True
+
+
+class CustomerArchiveRequest(BaseModel):
+    days: int = Field(30, ge=1, le=3650)
 
 
 class DeviceAssetInfo(BaseModel):
@@ -315,6 +328,7 @@ class ReportAnalyzeRequest(BaseModel):
     time_str: str = ""
     batches: list[ReportBatchRef] = Field(default_factory=list, max_length=50)
     use_ai: bool = True
+    generate_docx: bool = False
     inspector_name: str = "运维工程师"
     custom_prompt: str = Field("", max_length=2000)
     report_title: str = Field("", max_length=160)
@@ -339,6 +353,8 @@ class AIConfig(BaseModel):
 
 class AppSettings(BaseModel):
     ai: AIConfig = Field(default_factory=AIConfig)
+    app_title: str = Field("InspectTool", max_length=80)
+    app_subtitle: str = Field("机房设备巡检平台", max_length=120)
     ipmitool_path: str = ""
     listen_host: str = Field("127.0.0.1", max_length=100)
     listen_port: int = Field(8999, ge=1, le=65535)
@@ -428,14 +444,59 @@ class DiagSwitchCollectRequest(BaseModel):
     auto_analyze: bool = False
 
 
-class PortableKitExportRequest(BaseModel):
+class OfflineToolItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    device_type: DeviceType = "server"
+    version: str = Field("v1.0.0", max_length=40)
+    repo_url: str = Field("", max_length=300)
+    release_url: str = Field("", max_length=300)
+    win_binary: str = Field("", max_length=120)
+    linux_binary: str = Field("", max_length=120)
+    summary: str = Field("", max_length=400)
+    protocols_desc: str = Field("", max_length=200)
+    usage_commands: list[str] = Field(default_factory=list, max_length=20)
+    notes: str = Field("", max_length=500)
+
+
+class OfflineToolsUpdateRequest(BaseModel):
+    tools: list[OfflineToolItem] = Field(..., max_length=30)
+
+
+class IgnoreRuleCreate(BaseModel):
+    scope: Literal["device", "customer"] = "device"
+    device_id: str = Field("", max_length=120)
+    device_name: str = Field("", max_length=120)
+    ip: str = Field("", max_length=100)
+    category: str = Field("", max_length=60)
+    keyword: str = Field(..., min_length=1, max_length=200)
+    ignore_type: Literal["false_positive", "ignored"] = "ignored"
+    reason: str = Field("", max_length=300)
+
+
+class ReportLayoutSaveRequest(BaseModel):
     customer_name: str
-    device_ids: list[str] | None = None
-    protocols: list[ProtocolType] | None = None
-    tool_overrides: dict[str, list[str]] = Field(default_factory=dict)
-    platform: Literal["linux", "windows", "both"] = "both"
-    include_passwords: bool = False
-    include_python_runtime: bool = False
-    archive_format: Literal["tar.gz", "zip"] | None = None
-    concurrency: int = Field(5, ge=1, le=20)
-    timeout: int = Field(25, ge=5, le=180)
+    path: str = Field(..., min_length=1)
+    title: str | None = Field(None, max_length=160)
+    inspector_name: str | None = Field(None, max_length=80)
+    reviewer_name: str | None = Field(None, max_length=80)
+    org_name: str | None = Field(None, max_length=120)
+    executive_summary: str | None = Field(None, max_length=10000)
+    overview_paragraphs: list[str] | None = None
+    layout: dict[str, Any] | None = None
+    anomalies_updates: list[dict[str, Any]] | None = None
+    recommendation_items: list[dict[str, Any]] | None = None
+    generate_docx: bool = False
+
+
+class ReportPresetCreate(BaseModel):
+    id: str = Field("", max_length=64)
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field("", max_length=240)
+    layout: dict[str, Any]
+
+
+class ManualHealthyReportRequest(BaseModel):
+    inspector_name: str = Field("", max_length=80)
+    report_title: str = Field("", max_length=160)
+    inspection_date: str = Field("", max_length=20)

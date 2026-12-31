@@ -444,6 +444,7 @@ def start_inspection_job(
                         time_str=time_str,
                         use_ai=settings.ai.enabled,
                         inspector_name=settings.default_inspector_name,
+                        generate_docx=False,
                     )
                 except Exception as exc:
                     _LOG.exception("Auto analysis failed for job %s", job_id)
@@ -474,25 +475,24 @@ def get_inspection_job(job_id: str) -> dict[str, Any] | None:
         return copy.deepcopy(job) if job else None
 
 
-def list_inspection_runs(customer_name: str) -> list[dict[str, Any]]:
-    safe_customer = sanitize_segment(customer_name, "客户名称")
-    base = customer_log_dir(safe_customer)
-    if not base.exists():
-        return []
+def _collect_runs_from_root(safe_customer: str, root: Path, prefix: str = "", archived: bool = False) -> list[dict[str, Any]]:
     runs: list[dict[str, Any]] = []
-    for date_dir in sorted(base.iterdir(), reverse=True):
-        if not date_dir.is_dir():
+    if not root.exists():
+        return runs
+    for date_dir in sorted(root.iterdir(), reverse=True):
+        if not date_dir.is_dir() or date_dir.name == "_archive":
             continue
         for time_dir in sorted(date_dir.iterdir(), reverse=True):
             if not time_dir.is_dir():
                 continue
             manifest = read_json(time_dir / "manifest.json", {}) or {}
+            rel_base = f"{prefix}{date_dir.name}/{time_dir.name}"
             files = []
             for f in sorted(time_dir.iterdir()):
                 if f.is_file() and f.name != "manifest.json":
                     files.append({
                         "name": f.name,
-                        "rel_path": f"{date_dir.name}/{time_dir.name}/{f.name}",
+                        "rel_path": f"{rel_base}/{f.name}",
                         "size": f.stat().st_size,
                         "ext": f.suffix.lower(),
                     })
@@ -500,8 +500,9 @@ def list_inspection_runs(customer_name: str) -> list[dict[str, Any]]:
                 "customer_name": safe_customer,
                 "date_str": date_dir.name,
                 "time_str": time_dir.name,
-                "rel_path": f"{date_dir.name}/{time_dir.name}",
-                "log_dir": f"log/{safe_customer}/{date_dir.name}/{time_dir.name}",
+                "rel_path": rel_base,
+                "log_dir": f"log/{safe_customer}/{rel_base}",
+                "archived": archived,
                 "source": manifest.get("source", ""),
                 "started_at": manifest.get("started_at", ""),
                 "finished_at": manifest.get("finished_at", ""),
@@ -513,6 +514,15 @@ def list_inspection_runs(customer_name: str) -> list[dict[str, Any]]:
                 "devices": manifest.get("devices", []),
                 "files": files,
             })
+    return runs
+
+
+def list_inspection_runs(customer_name: str, include_archived: bool = False) -> list[dict[str, Any]]:
+    safe_customer = sanitize_segment(customer_name, "客户名称")
+    base = customer_log_dir(safe_customer)
+    runs = _collect_runs_from_root(safe_customer, base, prefix="", archived=False)
+    if include_archived:
+        runs.extend(_collect_runs_from_root(safe_customer, base / "_archive", prefix="_archive/", archived=True))
     return runs
 
 
