@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 
 from app import __version__, config
 from app.models import AppSettings, VENDOR_OPTIONS
-from app.services import analyzer, auth, offline_tools, security, storage
+from app.services import analyzer, auth, offline_tools, runtime_control, security, storage
 from app.services.protocols.ipmi_client import ipmi_backend_status
 
 router = APIRouter(tags=["settings"])
@@ -112,6 +112,18 @@ def test_ai(request: Request):
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"连接测试失败：{exc}")
+
+
+@router.post("/api/settings/shutdown")
+def shutdown_service(request: Request):
+    """Gracefully stop the running InspectTool server (admin/settings permission required)."""
+    auth.require_perm(request, "can_manage_settings")
+    managed = runtime_control.trigger_shutdown(delay_sec=0.35)
+    return {
+        "ok": True,
+        "managed": managed,
+        "message": "服务正在停止，稍后可关闭此页面。" if managed else "当前运行模式未挂载启动器退出回调，请关闭窗口或使用系统信号停止服务。",
+    }
 
 
 @router.get("/api/settings/health")

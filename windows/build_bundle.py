@@ -182,7 +182,7 @@ def main() -> int:
 
         # 3. Copy application files (strictly NO customer data, logs, secrets, or .git)
         print("[3/4] Staging application source, docs, and templates ...")
-        for fname in ("launcher.py", "start.bat", "install.bat", "VERSION", "README.md", "CHANGELOG.md", "requirements.txt"):
+        for fname in ("launcher.py", "start.bat", "start_debug.bat", "install.bat", "VERSION", "README.md", "CHANGELOG.md", "requirements.txt"):
             src = BASE_DIR / fname
             if src.is_file():
                 shutil.copy2(src, pkg_dir / fname)

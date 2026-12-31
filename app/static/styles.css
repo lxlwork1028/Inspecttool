@@ -720,9 +720,18 @@ tbody tr:hover { background: var(--surface-2); }
   min-height: 190px;
   flex-wrap: wrap;
 }
-.legend-list { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
-.legend-item { display: flex; align-items: center; gap: 8px; }
+.legend-list { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.legend-item { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; }
+.legend-item.is-link { cursor: pointer; text-decoration: none; color: inherit; transition: background 0.12s ease; }
+.legend-item.is-link:hover { background: var(--surface-2); }
+.legend-item.is-link:hover .legend-label { text-decoration: underline; color: var(--primary); }
 .legend-dot { width: 10px; height: 10px; border-radius: 3px; flex-shrink: 0; }
+.donut-slice.is-link { cursor: pointer; transition: opacity 0.15s ease; }
+.donut-slice.is-link:hover { opacity: 0.82; }
+th.th-sort { cursor: pointer; user-select: none; white-space: nowrap; }
+th.th-sort:hover { color: var(--primary); background: var(--surface-2); }
+.sort-ind { display: inline-block; margin-left: 4px; font-size: 11px; color: var(--muted); opacity: 0.65; }
+th.th-sort.sorted .sort-ind { color: var(--primary); opacity: 1; }
 
 /* Tabs */
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: 14px; }

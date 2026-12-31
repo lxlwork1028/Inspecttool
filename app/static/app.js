@@ -55,7 +55,7 @@ const PERM_LABELS = {
 
 const state = {
   view: "dashboard",
-  version: "0.5.0",
+  version: "0.5.1",
   author: "lxlwork1028",
   copyright: "© 2026 lxlwork1028. All Rights Reserved.",
   brand: { app_title: "InspectTool", app_subtitle: "机房设备巡检平台", has_logo: false, logo_url: "" },
@@ -85,7 +85,8 @@ const state = {
   selectedLogEntries: new Set(),
   selectedReportBatches: new Set(),
   expandedLogRuns: new Set(),
-  deviceFilter: { q: "", type: "", vendor: "" },
+  deviceFilter: { q: "", type: "", vendor: "", health: "" },
+  deviceSort: { key: "", dir: "asc" },
   toolFilter: { q: "", type: "", protocol: "" },
   activeInspectJob: null,
   activeAssetJob: null,
@@ -342,7 +343,7 @@ async function loadBootstrap() {
     api("/api/templates/info"),
     api("/api/tools/redfish-catalog").catch(() => ({ commands: [] })),
   ]);
-  state.version = setData.version || "0.5.0";
+  state.version = setData.version || "0.5.1";
   state.author = setData.author || "lxlwork1028";
   state.copyright = setData.copyright || "© 2026 lxlwork1028. All Rights Reserved.";
   if (setData.brand && typeof applyBrandUI === "function") applyBrandUI(setData.brand);
@@ -373,14 +374,17 @@ function syncUserUI() {
   const menu = document.getElementById("user-menu");
   const badge = document.getElementById("user-badge");
   const navUsers = document.getElementById("nav-users");
+  const shutdownBtn = document.getElementById("btn-shutdown-srv");
   if (state.currentUser) {
     menu.classList.remove("hidden");
     const roleLbl = ROLE_LABELS[state.currentUser.role] || state.currentUser.role;
     badge.textContent = `${state.currentUser.display_name || state.currentUser.username} (${roleLbl})`;
     if (navUsers) navUsers.classList.toggle("hidden", !hasPerm("can_manage_users"));
+    if (shutdownBtn) shutdownBtn.classList.toggle("hidden", !hasPerm("can_manage_settings"));
   } else {
     menu.classList.add("hidden");
     if (navUsers) navUsers.classList.add("hidden");
+    if (shutdownBtn) shutdownBtn.classList.add("hidden");
   }
 }
 
@@ -470,7 +474,7 @@ function setHeader(title, hint = "") {
 }
 
 // ---------- SVG Charts ----------
-function renderDonutSVG(segments) {
+function renderDonutSVG(segments, dataAttr = "") {
   const total = segments.reduce((a, b) => a + b.value, 0);
   if (total === 0) {
     return `<div class="muted">暂无统计数据</div>`;
@@ -479,13 +483,18 @@ function renderDonutSVG(segments) {
   let offset = 0;
   const circles = segments.filter(s => s.value > 0).map(s => {
     const dash = (s.value / total) * circ;
-    const node = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${s.color}" stroke-width="22" stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"/>`;
+    const linkAttrs = dataAttr && s.filterKey ? ` class="donut-slice is-link" ${dataAttr}="${esc(s.filterKey)}"` : "";
+    const titleTag = dataAttr && s.filterKey ? `<title>${esc(s.label)}：${s.value} 台（点击跳转筛选）</title>` : "";
+    const node = `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${s.color}" stroke-width="22" stroke-dasharray="${dash.toFixed(2)} ${circ.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"${linkAttrs}>${titleTag}</circle>`;
     offset += dash;
     return node;
   }).join("");
-  const legend = segments.map(s =>
-    `<div class="legend-item"><span class="legend-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span><strong>${s.value} 台</strong></div>`
-  ).join("");
+  const legend = segments.map(s => {
+    if (dataAttr && s.filterKey) {
+      return `<a href="javascript:void(0)" class="legend-item is-link" ${dataAttr}="${esc(s.filterKey)}" title="点击跳转到设备列表并筛选「${esc(s.label)}」"><span class="legend-dot" style="background:${s.color}"></span><span class="legend-label">${esc(s.label)}</span><strong>${s.value} 台</strong></a>`;
+    }
+    return `<div class="legend-item"><span class="legend-dot" style="background:${s.color}"></span><span>${esc(s.label)}</span><strong>${s.value} 台</strong></div>`;
+  }).join("");
   return `
     <div class="chart-box">
       <svg width="152" height="152" viewBox="0 0 152 152">
@@ -570,23 +579,23 @@ function renderDashboard(root) {
 
     <div class="grid-2">
       <div class="card">
-        <div class="card-header"><h2 class="card-title">当前客户设备健康分布</h2></div>
+        <div class="card-header"><h2 class="card-title">当前客户设备健康分布</h2><span class="muted" style="font-size:12px">点击状态可筛选设备列表</span></div>
         ${renderDonutSVG([
-          { label: "正常", value: healthCounts.healthy, color: "#16a34a" },
-          { label: "警告", value: healthCounts.warning, color: "#d97706" },
-          { label: "严重", value: healthCounts.critical, color: "#dc2626" },
-          { label: "未巡检/未知", value: healthCounts.unknown, color: "#94a3b8" },
-        ])}
+          { label: "正常", value: healthCounts.healthy, color: "#16a34a", filterKey: "healthy" },
+          { label: "警告", value: healthCounts.warning, color: "#d97706", filterKey: "warning" },
+          { label: "严重", value: healthCounts.critical, color: "#dc2626", filterKey: "critical" },
+          { label: "未巡检/未知", value: healthCounts.unknown, color: "#94a3b8", filterKey: "unknown" },
+        ], "data-dash-health")}
       </div>
       <div class="card">
-        <div class="card-header"><h2 class="card-title">当前客户设备类型构成</h2></div>
+        <div class="card-header"><h2 class="card-title">当前客户设备类型构成</h2><span class="muted" style="font-size:12px">点击类型可筛选设备列表</span></div>
         ${renderDonutSVG([
-          { label: "服务器", value: typeCounts.server, color: "#2563eb" },
-          { label: "存储设备", value: typeCounts.storage, color: "#0d9488" },
-          { label: "交换机", value: typeCounts.switch, color: "#6366f1" },
-          { label: "虚拟化/超融合", value: typeCounts.virtualization, color: "#7c3aed" },
-          { label: "其他设备", value: typeCounts.other, color: "#64748b" },
-        ])}
+          { label: "服务器", value: typeCounts.server, color: "#2563eb", filterKey: "server" },
+          { label: "存储设备", value: typeCounts.storage, color: "#0d9488", filterKey: "storage" },
+          { label: "交换机", value: typeCounts.switch, color: "#6366f1", filterKey: "switch" },
+          { label: "虚拟化/超融合", value: typeCounts.virtualization, color: "#7c3aed", filterKey: "virtualization" },
+          { label: "其他设备", value: typeCounts.other, color: "#64748b", filterKey: "other" },
+        ], "data-dash-type")}
       </div>
     </div>
 
@@ -666,19 +675,78 @@ function renderDashboard(root) {
       .then(() => toast(`已开始下载「${b.dataset.backupCust}」全量数据备份`))
       .catch(err => toast(err.message, "err"));
   });
+  root.querySelectorAll("[data-dash-health]").forEach(el => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      state.deviceFilter = { q: "", type: "", vendor: "", health: el.dataset.dashHealth };
+      switchView("devices");
+    };
+  });
+  root.querySelectorAll("[data-dash-type]").forEach(el => {
+    el.onclick = (e) => {
+      e.preventDefault();
+      state.deviceFilter = { q: "", type: el.dataset.dashType, vendor: "", health: "" };
+      switchView("devices");
+    };
+  });
 }
 
 // ---------- View 2: Devices & Assets ----------
+function _ipSortValue(ip) {
+  const s = String(ip || "").trim();
+  const m = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    return ((+m[1]) * 16777216) + ((+m[2]) * 65536) + ((+m[3]) * 256) + (+m[4]);
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+const _HEALTH_SORT_RANK = { critical: 0, warning: 1, healthy: 2, unknown: 3 };
+const _CHECK_SORT_RANK = { online: 0, auth_failed: 1, unreachable: 2, unknown: 3 };
+
 function filteredDevices() {
   const q = state.deviceFilter.q.trim().toLowerCase();
-  return state.devices.filter(d => {
+  const list = state.devices.filter(d => {
     if (state.deviceFilter.type && d.device_type !== state.deviceFilter.type) return false;
     if (state.deviceFilter.vendor && d.vendor !== state.deviceFilter.vendor) return false;
+    if (state.deviceFilter.health && (d.last_health_status || "unknown") !== state.deviceFilter.health) return false;
     if (q) {
       const hay = `${d.name} ${d.ip} ${d.bmc_ip} ${d.vendor} ${d.model} ${d.serial_number} ${d.location} ${d.role}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
+  });
+  const { key, dir } = state.deviceSort || {};
+  if (!key) return list;
+  const mul = dir === "desc" ? -1 : 1;
+  return [...list].sort((a, b) => {
+    let cmp = 0;
+    if (key === "bmc_ip") {
+      const ia = _ipSortValue(a.bmc_ip || a.ip);
+      const ib = _ipSortValue(b.bmc_ip || b.ip);
+      cmp = (ia !== ib) ? (ia - ib) : String(a.bmc_ip || a.ip || "").localeCompare(String(b.bmc_ip || b.ip || ""), "zh-CN");
+    } else if (key === "health_status") {
+      const ha = _HEALTH_SORT_RANK[a.last_health_status || "unknown"] ?? 9;
+      const hb = _HEALTH_SORT_RANK[b.last_health_status || "unknown"] ?? 9;
+      cmp = ha - hb;
+    } else if (key === "check_status") {
+      const ca = _CHECK_SORT_RANK[a.last_check_status || "unknown"] ?? 9;
+      const cb = _CHECK_SORT_RANK[b.last_check_status || "unknown"] ?? 9;
+      cmp = (ca !== cb) ? (ca - cb) : ((a.last_check_ms ?? 999999) - (b.last_check_ms ?? 999999));
+    } else if (key === "serial_number") {
+      const sa = String(a.serial_number || (a.asset_info && a.asset_info.serial_number) || "");
+      const sb = String(b.serial_number || (b.asset_info && b.asset_info.serial_number) || "");
+      cmp = sa.localeCompare(sb, "zh-CN");
+    } else if (key === "device_type") {
+      cmp = String(TYPE_LABELS[a.device_type] || a.device_type || "").localeCompare(String(TYPE_LABELS[b.device_type] || b.device_type || ""), "zh-CN");
+    } else if (key === "vendor") {
+      const va = `${a.vendor || ""} ${a.model || (a.asset_info && a.asset_info.model) || ""}`;
+      const vb = `${b.vendor || ""} ${b.model || (b.asset_info && b.asset_info.model) || ""}`;
+      cmp = va.localeCompare(vb, "zh-CN");
+    } else {
+      cmp = String(a[key] || "").localeCompare(String(b[key] || ""), "zh-CN");
+    }
+    return cmp * mul;
   });
 }
 
@@ -723,6 +791,13 @@ function renderDevices(root) {
             <option value="">全部厂家</option>
             ${VENDORS.map(v => `<option value="${esc(v)}" ${state.deviceFilter.vendor === v ? "selected" : ""}>${esc(v)}</option>`).join("")}
           </select>
+          <select id="dev-health">
+            <option value="">全部健康状态</option>
+            <option value="healthy" ${state.deviceFilter.health === "healthy" ? "selected" : ""}>正常</option>
+            <option value="warning" ${state.deviceFilter.health === "warning" ? "selected" : ""}>警告</option>
+            <option value="critical" ${state.deviceFilter.health === "critical" ? "selected" : ""}>严重</option>
+            <option value="unknown" ${state.deviceFilter.health === "unknown" ? "selected" : ""}>未巡检/未知</option>
+          </select>
         </div>
         <div class="toolbar-group" style="gap:6px">
           <span class="muted" id="dev-count-hint" style="font-size:12.5px;margin-right:4px">共 ${list.length} / ${state.devices.length} 台设备</span>
@@ -740,15 +815,27 @@ function renderDevices(root) {
           <thead>
             <tr>
               <th style="width:36px"><input type="checkbox" id="dev-check-all" ${allChecked ? "checked" : ""} /></th>
-              <th>设备名称 / 角色</th>
-              <th>BMC / 带外 IP</th>
-              <th>类型</th>
-              <th>厂家 / 型号</th>
-              <th>序列号 (SN)</th>
+              ${[
+                ["name", "设备名称 / 角色"],
+                ["bmc_ip", "BMC / 带外 IP"],
+                ["device_type", "类型"],
+                ["vendor", "厂家 / 型号"],
+                ["serial_number", "序列号 (SN)"],
+              ].map(([k, lbl]) => {
+                const active = state.deviceSort.key === k;
+                const ind = active ? (state.deviceSort.dir === "asc" ? "▲" : "▼") : "↕";
+                return `<th class="th-sort ${active ? "sorted" : ""}" data-dev-sort="${k}" title="点击排序">${lbl}<span class="sort-ind">${ind}</span></th>`;
+              }).join("")}
               <th>配置摘要</th>
               <th>协议</th>
-              <th>通讯状态</th>
-              <th>健康状态</th>
+              ${[
+                ["check_status", "通讯状态"],
+                ["health_status", "健康状态"],
+              ].map(([k, lbl]) => {
+                const active = state.deviceSort.key === k;
+                const ind = active ? (state.deviceSort.dir === "asc" ? "▲" : "▼") : "↕";
+                return `<th class="th-sort ${active ? "sorted" : ""}" data-dev-sort="${k}" title="点击排序">${lbl}<span class="sort-ind">${ind}</span></th>`;
+              }).join("")}
               <th>操作</th>
             </tr>
           </thead>
@@ -939,6 +1026,20 @@ function renderDevices(root) {
   devQ.oninput = (e) => { if (!devComposing) { state.deviceFilter.q = e.target.value; renderDeviceRows(); } };
   document.getElementById("dev-type").onchange = (e) => { state.deviceFilter.type = e.target.value; renderDeviceRows(); };
   document.getElementById("dev-vendor").onchange = (e) => { state.deviceFilter.vendor = e.target.value; renderDeviceRows(); };
+  document.getElementById("dev-health").onchange = (e) => { state.deviceFilter.health = e.target.value; renderDeviceRows(); };
+  root.querySelectorAll("[data-dev-sort]").forEach(th => {
+    th.onclick = () => {
+      const k = th.dataset.devSort;
+      if (state.deviceSort.key !== k) {
+        state.deviceSort = { key: k, dir: "asc" };
+      } else if (state.deviceSort.dir === "asc") {
+        state.deviceSort = { key: k, dir: "desc" };
+      } else {
+        state.deviceSort = { key: "", dir: "asc" };
+      }
+      renderDevices(root);
+    };
+  });
   document.getElementById("dev-check-all").onchange = (e) => {
     const curList = filteredDevices();
     if (e.target.checked) curList.forEach(d => state.selectedDeviceIds.add(d.id));
@@ -4005,6 +4106,27 @@ function initApp() {
     syncUserUI();
     showAuthOverlay(false);
   };
+  const shutdownBtn = document.getElementById("btn-shutdown-srv");
+  if (shutdownBtn) {
+    shutdownBtn.onclick = async () => {
+      const ok = await confirmDialog({
+        title: "确认退出服务",
+        message: "确定停止后台 InspectTool 服务？停止后当前网页将无法访问，如需再次使用请重新双击 start.bat 启动。",
+        confirmText: "停止并退出",
+      });
+      if (!ok) return;
+      try {
+        const res = await api("/api/settings/shutdown", { method: "POST" });
+        if (res.managed) {
+          document.body.innerHTML = `<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);padding:24px;text-align:center"><div><h2 style="margin-bottom:8px">InspectTool 服务已停止</h2><p class="muted">可以安全关闭此浏览器标签页；如需重新使用，请双击 start.bat 启动。</p></div></div>`;
+        } else {
+          toast(res.message || "已发送退出请求", "info");
+        }
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    };
+  }
   document.getElementById("modal-close").onclick = closeModal;
   document.getElementById("modal-backdrop").onclick = (e) => {
     if (e.target.id === "modal-backdrop") closeModal();

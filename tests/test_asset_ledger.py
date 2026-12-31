@@ -273,3 +273,33 @@ def test_demo_seed_has_verified_checks_and_collected_pnsn_assets(isolated_env: P
     assert len(wb.sheetnames) == 6  # 总览 + 列表 + 4 devices
     assert wb["总览"]["B5"].value == 4  # all 4 collected
     assert wb["总览"]["F5"].value >= 40  # rich components count
+
+
+def test_shutdown_api_requires_admin_and_invokes_callback(isolated_env: Path):
+    from app.services import runtime_control
+
+    client = _admin_client()
+    called = threading.Event()
+    runtime_control.register_shutdown_callback(lambda: called.set())
+    try:
+        # Viewer must be rejected (403)
+        rv = client.post("/api/users", json={"username": "ro_user", "password": "ViewerPassword1!", "role": "viewer"})
+        assert rv.status_code == 200, rv.text
+        from fastapi.testclient import TestClient
+        from app.main import app
+
+        vc = TestClient(app)
+        assert vc.post("/api/auth/login", json={"username": "ro_user", "password": "ViewerPassword1!"}).status_code == 200
+        assert vc.post("/api/settings/shutdown").status_code == 403
+        assert not called.is_set()
+
+        # Admin triggers graceful shutdown callback
+        rs = client.post("/api/settings/shutdown")
+        assert rs.status_code == 200 and rs.json()["managed"] is True
+        assert called.wait(timeout=2.0)
+    finally:
+        runtime_control.register_shutdown_callback(None)
+
+    # Without callback registered, returns managed=False safely without killing process
+    rs2 = client.post("/api/settings/shutdown")
+    assert rs2.status_code == 200 and rs2.json()["managed"] is False
