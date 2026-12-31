@@ -1,6 +1,6 @@
 # 机房设备巡检工具（InspectTool）安装与部署手册
 
-> 适用版本：**v0.3.0** | 作者：`lxlwork1028` | © 2026 lxlwork1028. All Rights Reserved.
+> 适用版本：**v0.4.0** | 作者：`lxlwork1028` | 项目地址：[github.com/lxlwork1028/Inspecttool](https://github.com/lxlwork1028/Inspecttool) | © 2026 lxlwork1028. All Rights Reserved.
 
 ---
 
@@ -23,7 +23,7 @@
 
 内置独立 CPython 3.12 与全部依赖（`runtime\python\`），**无需安装 Python、无需配置环境变量、无需联网**：
 
-1. 前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载 **`InspectTool-v0.3.0-windows-x64-portable.zip`**。
+1. 前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载对应版本的 **`InspectTool-v<VERSION>-windows-x64-portable.zip`**。
 2. 完整解压到任意目录（例如 `D:\InspectTool`，建议路径不要过深）。
 3. 双击根目录 **`start.bat`**，等待数秒后浏览器会自动打开 `http://127.0.0.1:8999`。
 4. **后续升级**：停止旧服务 → 将新版本 zip 内文件解压覆盖原目录即可。便携包不包含 `data\`、`log\` 与 `.master.key`，客户资产、历史报告、账号和加密密钥都会完整保留。
@@ -63,9 +63,37 @@ D:\devtools\uv\uv.exe pip install --python .\.venv\Scripts\python.exe -r require
 
 ---
 
-## 3. Linux 部署（Ubuntu 22.04 LTS x86_64）
+## 3. Linux 部署（x86_64）
 
-### 方式 A：在线源码部署
+### 方式一：绿色免安装便携包（最推荐 · 解压即用）
+
+通过 GitHub Actions 自动构建的便携包内置独立 CPython 3.12（`runtime/python/`）、全部预装依赖（含 `bcrypt`、`cryptography`、`matplotlib` 等）及开源中文字体，**无需联网、无需 `apt`、无需 `pip`、无需 `gcc`**，也不影响系统自带 Python：
+
+1. 前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载 **`InspectTool-v<VERSION>-linux-x86_64-portable.tar.gz`**。
+2. 上传至服务器并解压到目标目录（如 `/opt/inspecttool`）：
+   ```bash
+   sudo mkdir -p /opt/inspecttool
+   sudo chown "$USER:$USER" /opt/inspecttool
+   tar -xzf InspectTool-v*-linux-x86_64-portable.tar.gz -C /opt/inspecttool --strip-components=1
+   cd /opt/inspecttool
+   ```
+3. 直接启动（默认监听 `0.0.0.0:8999`）：
+   ```bash
+   bash start.sh --bg      # 后台常驻启动
+   bash status.sh          # 查看进程与健康检查
+   bash stop.sh            # 停止服务
+   ```
+4. （可选）配置 `systemd` 开机自启：
+   ```bash
+   bash install.sh --host 0.0.0.0 --port 8999   # 自动跳过依赖安装，仅校验并生成 service 文件
+   sudo cp /opt/inspecttool/inspecttool.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now inspecttool
+   ```
+5. 防火墙放行（如启用 `ufw`）：`sudo ufw allow 8999/tcp`。
+6. **后续升级**：停止旧服务 → 将新版本便携包解压覆盖原目录即可，原有 `data/`、`log/` 与 `.master.key` 均完整保留。
+
+### 方式二：在线源码部署
 
 ```bash
 sudo apt update && sudo apt install -y python3.12 python3.12-venv git ipmitool
@@ -80,45 +108,16 @@ cd /opt/inspecttool
 python3.12 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 
-# 前台调试
-./.venv/bin/python launcher.py --host 0.0.0.0 --port 8999 --no-browser
-
-# 或使用 linux/start.sh 后台运行
+# 使用 linux/start.sh 后台运行
 chmod +x linux/*.sh
 bash linux/start.sh --bg --host 0.0.0.0 --port 8999
 ```
 
-### 方式 B：离线部署包安装（机房无外网环境）
+### 方式三：离线 wheel 安装包部署（备用）
 
-1. 上传离线安装包 `inspecttool-ubuntu2204-offline-*.tar.gz` 至服务器并解压：
-   ```bash
-   sudo mkdir -p /opt/inspecttool
-   sudo chown "$USER:$USER" /opt/inspecttool
-   tar -xzf inspecttool-ubuntu2204-offline-*.tar.gz -C /opt/inspecttool --strip-components=1
-   cd /opt/inspecttool
-   ```
-2. 执行一键离线安装（自动解压独立 Python 3.12、安装离线 wheels、部署中文字体、校验依赖并生成 `inspecttool.service`）：
-   ```bash
-   bash install.sh --host 0.0.0.0 --port 8999
-   # 如包内附带了 debs/ipmitool*.deb 且需要原生 ipmitool，可附加 --install-ipmitool（需 root）
-   ```
-3. 启停与状态检查：
-   ```bash
-   bash start.sh --bg      # 后台常驻启动
-   bash status.sh          # 查看进程与健康检查
-   bash stop.sh            # 停止服务
-   ```
-4. 防火墙放行（如启用 `ufw`）：
-   ```bash
-   sudo ufw allow 8999/tcp
-   ```
-5. 配置 `systemd` 开机自启（推荐）：
-   ```bash
-   sudo cp /opt/inspecttool/inspecttool.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable --now inspecttool
-   sudo systemctl status inspecttool
-   ```
+如自行使用 `python linux/build_bundle.py` 打包了含 `runtime/python3-linux-x86_64.tar.gz` 与 `wheels/*.whl` 的离线安装盘：
+1. 解压后执行 `bash install.sh --host 0.0.0.0 --port 8999`（如需安装随包 `ipmitool` `.deb` 可加 `--install-ipmitool`）。
+2. 按提示执行 `bash start.sh --bg` 或启用 `systemd` 服务。
 
 ---
 

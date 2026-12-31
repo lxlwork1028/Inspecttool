@@ -242,6 +242,7 @@ function renderMarkdownSafe(mdText) {
   const lines = String(mdText || "").replace(/\r\n/g, "\n").split("\n");
   const inline = (s) => esc(s)
     .replace(/<br\s*\/?>/gi, "<br>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/\*([^*\n]+)\*/g, "<em>$1</em>");

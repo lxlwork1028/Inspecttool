@@ -2,26 +2,41 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$DIR"
+if [ -f "$DIR/launcher.py" ]; then
+  APP_DIR="$DIR"
+else
+  APP_DIR="$(cd "$DIR/.." && pwd)"
+fi
+cd "$APP_DIR"
 
 HOST="${INSPECTTOOL_HOST:-0.0.0.0}"
 PORT="${INSPECTTOOL_PORT:-8999}"
 BG=0
-PID_FILE="$DIR/.inspecttool.pid"
-LOG_FILE="$DIR/server.log"
+PID_FILE="$APP_DIR/.inspecttool.pid"
+LOG_FILE="$APP_DIR/server.log"
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --bg|-d) BG=1 ;;
     --host) shift; HOST="${1:-0.0.0.0}" ;;
-    --port) shift; PORT="${1:-8080}" ;;
+    --port) shift; PORT="${1:-8999}" ;;
+    -h|--help)
+      echo "用法: bash start.sh [--bg] [--host 0.0.0.0] [--port 8999]"
+      exit 0
+      ;;
   esac
   shift
 done
 
-PY="$DIR/.venv/bin/python"
-if [ ! -x "$PY" ]; then
-  echo "[错误] 未找到虚拟环境 $PY，请先执行: bash install.sh"
+# Priority: green portable runtime -> local .venv
+if [ -x "$APP_DIR/runtime/python/bin/python3" ]; then
+  PY="$APP_DIR/runtime/python/bin/python3"
+elif [ -x "$APP_DIR/.venv/bin/python" ]; then
+  PY="$APP_DIR/.venv/bin/python"
+else
+  echo "[错误] 未找到可用的 Python 运行环境。"
+  echo "  - 如使用绿色便携包，请确认已完整解压且 runtime/python/bin/python3 存在。"
+  echo "  - 如使用源码或离线 wheel 包，请先执行: bash install.sh"
   exit 1
 fi
 
@@ -34,7 +49,7 @@ if [ -f "$PID_FILE" ]; then
 fi
 
 if [ "$BG" = "1" ]; then
-  nohup "$PY" "$DIR/launcher.py" --host "$HOST" --port "$PORT" --no-browser >>"$LOG_FILE" 2>&1 &
+  nohup "$PY" "$APP_DIR/launcher.py" --host "$HOST" --port "$PORT" --no-browser >>"$LOG_FILE" 2>&1 &
   NEW_PID=$!
   echo "$NEW_PID" > "$PID_FILE"
   sleep 2
@@ -49,5 +64,5 @@ if [ "$BG" = "1" ]; then
     exit 1
   fi
 else
-  exec "$PY" "$DIR/launcher.py" --host "$HOST" --port "$PORT" --no-browser
+  exec "$PY" "$APP_DIR/launcher.py" --host "$HOST" --port "$PORT" --no-browser
 fi
