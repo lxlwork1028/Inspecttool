@@ -1,6 +1,6 @@
 # 机房设备巡检工具 (InspectTool)
 
-面向机房服务器、存储设备与交换机的本地化自动化巡检工具，支持 **Windows 离线机房环境** 运行（前端零外部 CDN 依赖），采用 **Python FastAPI + 简洁中文 Web 界面**，方便在反重力（Antigravity）中持续迭代功能与调整交互。
+面向机房服务器、存储设备与交换机的本地化自动化巡检工具，支持 **Windows 离线机房环境** 运行（前端零外部 CDN 依赖），采用 **Python FastAPI + 简洁中文 Web 界面**。
 
 ## 目录结构
 
@@ -36,7 +36,7 @@ d:\Inspecttool\
 
 ## 快速启动
 
-- **Windows 零安装绿色版（推荐）**：前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载 `InspectTool-v0.3.0-windows-x64-portable.zip` → 解压 → 双击 [start.bat](start.bat)。
+- **Windows 零安装绿色版（推荐）**：前往 [GitHub Releases](https://github.com/lxlwork1028/Inspecttool/releases) 下载 `InspectTool-v0.x.x-windows-x64-portable.zip` → 解压 → 双击 [start.bat](start.bat)。
 - **Windows 源码一键启动**：克隆仓库后直接双击 [start.bat](start.bat)（首次缺失环境时会自动调用 [install.bat](install.bat) 初始化 `.venv` 并安装依赖，官方源失败自动切换清华镜像）。
 - **命令行启动**：
   ```powershell
