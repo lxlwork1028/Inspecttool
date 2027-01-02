@@ -17,7 +17,18 @@ router = APIRouter(tags=["offline_tools"])
 @router.get("/api/offline-tools")
 def get_offline_tools(request: Request):
     auth.require_user(request)
-    return {"tools": offline_tools.list_offline_tools()}
+    return {
+        "tools": offline_tools.list_offline_tools(),
+        "manifest_url": offline_tools.DEFAULT_MANIFEST_URL,
+        "release_repo": offline_tools.PUBLIC_RELEASE_REPO,
+    }
+
+
+@router.get("/api/offline-tools/latest")
+def get_offline_tools_latest(request: Request):
+    """Fetch latest binary-only release manifest (no GitHub token required; offline-safe)."""
+    auth.require_user(request)
+    return offline_tools.fetch_latest_manifest()
 
 
 @router.put("/api/offline-tools")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import uuid
 import zipfile
@@ -11,9 +12,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from app import config
 from app.models import DEVICE_TYPE_LABELS, HEALTH_LABELS
 from app.services import storage
+
+PUBLIC_RELEASE_REPO = "lxlwork1028/inspect-tools-releases"
+DEFAULT_MANIFEST_URL = os.environ.get(
+    "INSPECTTOOL_OFFLINE_MANIFEST_URL",
+    f"https://raw.githubusercontent.com/{PUBLIC_RELEASE_REPO}/main/latest.json",
+).strip()
+_RELEASE_BASE = f"https://github.com/{PUBLIC_RELEASE_REPO}/releases"
 
 _MAX_LOGO_BYTES = 2 * 1024 * 1024  # 2 MiB
 _MAX_RESULT_ZIP_BYTES = 250 * 1024 * 1024
@@ -25,10 +35,12 @@ DEFAULT_OFFLINE_TOOLS: list[dict[str, Any]] = [
         "name": "通用服务器巡检工具",
         "device_type": "server",
         "version": "v1.0.0",
-        "repo_url": "https://github.com/lxlwork1028/srv_inspect_tool",
-        "release_url": "https://github.com/lxlwork1028/srv_inspect_tool/releases",
+        "repo_url": "",
+        "release_url": f"{_RELEASE_BASE}/tag/srv_inspect_tool-v1.0.0",
         "win_binary": "srv_inspect_tool.exe",
         "linux_binary": "srv_inspect_tool-linux-amd64",
+        "win_url": f"{_RELEASE_BASE}/download/srv_inspect_tool-v1.0.0/srv_inspect_tool.exe",
+        "linux_url": f"{_RELEASE_BASE}/download/srv_inspect_tool-v1.0.0/srv_inspect_tool-linux-amd64",
         "summary": "针对无外网机房的跨平台静态单文件服务器巡检工具（Go + 内嵌 Web UI & CLI）。",
         "protocols_desc": "Redfish / IPMI (lanplus/lan) + TSR/.sds/onekeylog 离线包与 SSH 回显解析",
         "usage_commands": [
@@ -48,10 +60,12 @@ DEFAULT_OFFLINE_TOOLS: list[dict[str, Any]] = [
         "name": "存储设备离线巡检工具",
         "device_type": "storage",
         "version": "v1.0.0",
-        "repo_url": "https://github.com/lxlwork1028/storage_inspect_tool",
-        "release_url": "https://github.com/lxlwork1028/storage_inspect_tool/releases",
+        "repo_url": "",
+        "release_url": f"{_RELEASE_BASE}/tag/storage_inspect_tool-v1.0.0",
         "win_binary": "storage_inspect_tool.exe",
         "linux_binary": "storage_inspect_tool-linux-amd64",
+        "win_url": f"{_RELEASE_BASE}/download/storage_inspect_tool-v1.0.0/storage_inspect_tool.exe",
+        "linux_url": f"{_RELEASE_BASE}/download/storage_inspect_tool-v1.0.0/storage_inspect_tool-linux-amd64",
         "summary": "严格只读的存储阵列批量离线单文件巡检工具（内置 Web UI & CLI，默认端口 8088）。",
         "protocols_desc": "REST API (Dell SC / Unity / PowerStore / HDS VSP) / SNMPv2c·v3 / SSH & CLI 离线回显",
         "usage_commands": [
@@ -71,10 +85,12 @@ DEFAULT_OFFLINE_TOOLS: list[dict[str, Any]] = [
         "name": "通用交换机离线巡检工具",
         "device_type": "switch",
         "version": "v1.0.0",
-        "repo_url": "https://github.com/lxlwork1028/sw_inspect_tool",
-        "release_url": "https://github.com/lxlwork1028/sw_inspect_tool/releases",
+        "repo_url": "",
+        "release_url": f"{_RELEASE_BASE}/tag/sw_inspect_tool-v1.0.0",
         "win_binary": "sw_inspect_tool.exe",
         "linux_binary": "sw_inspect_tool-linux-amd64",
+        "win_url": f"{_RELEASE_BASE}/download/sw_inspect_tool-v1.0.0/sw_inspect_tool.exe",
+        "linux_url": f"{_RELEASE_BASE}/download/sw_inspect_tool-v1.0.0/sw_inspect_tool-linux-amd64",
         "summary": "网络与光纤 (FC SAN) 交换机一体化离线单文件巡检工具（默认端口 8087）。",
         "protocols_desc": "纯 Go SSH 交互式 CLI / SNMPv2c·v3 + 离线 SSH 回显解析",
         "usage_commands": [
@@ -94,10 +110,12 @@ DEFAULT_OFFLINE_TOOLS: list[dict[str, Any]] = [
         "name": "VMware 虚拟化离线巡检工具",
         "device_type": "virtualization",
         "version": "v1.0.0",
-        "repo_url": "https://github.com/lxlwork1028/vmware_inspect_tool",
-        "release_url": "https://github.com/lxlwork1028/vmware_inspect_tool/releases",
+        "repo_url": "",
+        "release_url": f"{_RELEASE_BASE}/tag/vmware_inspect_tool-v1.0.0",
         "win_binary": "vmware_inspect_tool.exe",
         "linux_binary": "vmware_inspect_tool-linux-amd64",
+        "win_url": f"{_RELEASE_BASE}/download/vmware_inspect_tool-v1.0.0/vmware_inspect_tool.exe",
+        "linux_url": f"{_RELEASE_BASE}/download/vmware_inspect_tool-v1.0.0/vmware_inspect_tool-linux-amd64",
         "summary": "覆盖 vCSA / ESXi / vSAN / 插件扩展与 RVTools 离线导入的单文件工具（默认端口 8086）。",
         "protocols_desc": "vSphere 只读 API / Skyline Health + RVTools Excel/ZIP 离线导入",
         "usage_commands": [
@@ -115,6 +133,34 @@ DEFAULT_OFFLINE_TOOLS: list[dict[str, Any]] = [
 ]
 
 _TOOL_BY_ID = {t["id"]: t for t in DEFAULT_OFFLINE_TOOLS}
+
+
+def fetch_latest_manifest(timeout: float = 6.0) -> dict[str, Any]:
+    """Fetch public binary-only release manifest (latest.json) without any GitHub token.
+
+    Gracefully returns ok=False on offline/air-gapped hosts so the UI never blocks or errors out.
+    """
+    url = DEFAULT_MANIFEST_URL
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            resp = client.get(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+            resp.raise_for_status()
+            data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("tools"), dict):
+            return {"ok": False, "manifest_url": url, "error": "清单格式无效", "tools": {}}
+        return {
+            "ok": True,
+            "manifest_url": url,
+            "updated_at": str(data.get("updated_at") or ""),
+            "tools": data["tools"],
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "manifest_url": url,
+            "error": str(exc),
+            "tools": {},
+        }
 
 
 def list_offline_tools() -> list[dict[str, Any]]:
@@ -145,6 +191,8 @@ def save_offline_tools(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "release_url": str(item.get("release_url") or "").strip(),
             "win_binary": str(item.get("win_binary") or "").strip(),
             "linux_binary": str(item.get("linux_binary") or "").strip(),
+            "win_url": str(item.get("win_url") or "").strip(),
+            "linux_url": str(item.get("linux_url") or "").strip(),
             "summary": str(item.get("summary") or "").strip(),
             "protocols_desc": str(item.get("protocols_desc") or "").strip(),
             "usage_commands": [str(x) for x in (item.get("usage_commands") or []) if str(x).strip()],

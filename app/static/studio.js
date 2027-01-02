@@ -310,8 +310,27 @@ function openGoResultImportModal() {
 }
 
 // ---------- View: Offline Single-File Go Tools Download & Export devices.json ----------
+let _offlineLatestCache = null; // { ok, updated_at, tools, error, checked }
+
+async function refreshOfflineLatest(root, manual = false) {
+  const chip = document.getElementById("ot-latest-chip");
+  if (chip) chip.textContent = "正在检查最新版本...";
+  try {
+    const res = await api("/api/offline-tools/latest");
+    _offlineLatestCache = { ...res, checked: true };
+    if (manual) {
+      toast(res.ok ? `已同步最新版本清单（${res.updated_at || "刚刚"}）` : `暂时无法获取最新清单（离线或网络超时），继续显示内置地址`, res.ok ? "ok" : "warn");
+    }
+    if (state.view === "offline_tools") renderOfflineTools(root || document.getElementById("view-root"));
+  } catch (err) {
+    _offlineLatestCache = { ok: false, tools: {}, error: err.message, checked: true };
+    if (manual) toast(`检查更新失败：${err.message}`, "warn");
+    if (chip) chip.textContent = "离线模式（显示内置地址）";
+  }
+}
+
 async function renderOfflineTools(root) {
-  setHeader("离线巡检工具", "GitHub 单文件工具下载 · 导出原生 devices.json");
+  setHeader("离线巡检工具", "静态单文件 Go 工具 · 仅分发编译产物（源码保持私有）");
   if (!state.offlineTools || !state.offlineTools.length) {
     try {
       const res = await api("/api/offline-tools");
@@ -326,15 +345,21 @@ async function renderOfflineTools(root) {
   for (const d of state.devices) {
     if (countsByType[d.device_type] !== undefined) countsByType[d.device_type] += 1;
   }
+  const latestMap = (_offlineLatestCache && _offlineLatestCache.ok && _offlineLatestCache.tools) ? _offlineLatestCache.tools : {};
+  const statusChip = !_offlineLatestCache
+    ? "未检查更新"
+    : (_offlineLatestCache.ok ? `已同步清单 · ${String(_offlineLatestCache.updated_at || "").slice(0, 10)}` : "离线模式（内置链接）");
 
   root.innerHTML = `
     <div class="card">
       <div class="toolbar">
         <div>
           <h2 class="card-title">单文件离线巡检工具（U 盘 / 隔离网命令行使用）</h2>
-          <p class="card-subtitle">本平台仅负责可直连巡检与归档出报告。遇到隔离机房时，下载对应单文件工具并将导出的 <code>*_{工具ID}_devices.json</code> 或 <code>devices.json</code> 放到工具<strong>同目录</strong>直接启动加载（专属文件名优先匹配，4 款工具同目录互不冲突，数据目录分别为 <code>srv_data</code> / <code>storage_data</code> / <code>sw_data</code> / <code>VMware_data</code>），或启动后在界面导入 Excel/JSON。</p>
+          <p class="card-subtitle">本平台仅负责可直连巡检与归档出报告。遇到隔离机房时，从公开二进制发布仓库直下对应单文件工具（<strong>源码仓库保持私有</strong>），并将导出的 <code>*_{工具ID}_devices.json</code> 或 <code>devices.json</code> 放到工具<strong>同目录</strong>直接启动加载（专属文件名优先匹配，4 款工具同目录互不冲突，数据目录分别为 <code>srv_data</code> / <code>storage_data</code> / <code>sw_data</code> / <code>VMware_data</code>），或启动后在界面导入 Excel/JSON。</p>
         </div>
         <div class="toolbar-group">
+          <span class="badge ${_offlineLatestCache && _offlineLatestCache.ok ? "badge-success" : "badge-neutral"}" id="ot-latest-chip" style="font-size:11.5px">${esc(statusChip)}</span>
+          <button class="btn btn-sm" id="ot-check-latest">检查最新版本</button>
           <button class="btn btn-primary btn-sm" id="ot-import-zip">导入结果 JSON 包 (.zip)</button>
           <label style="font-size:12.5px"><input type="checkbox" id="ot-include-pwd" /> 导出 JSON 时包含明文密码（仅限受控运维 U 盘）</label>
           ${hasPerm("can_manage_settings") ? `<button class="btn btn-sm" id="ot-edit-versions">维护版本与链接</button>` : ""}
@@ -346,6 +371,15 @@ async function renderOfflineTools(root) {
       ${state.offlineTools.map(t => {
         const cnt = countsByType[t.device_type] || 0;
         const cmds = (t.usage_commands || []).join("\n");
+        const rem = latestMap[t.id] || null;
+        const dispVer = (rem && rem.version) ? rem.version : t.version;
+        const winUrl = (rem && rem.win_url) ? rem.win_url : (t.win_url || "");
+        const linuxUrl = (rem && rem.linux_url) ? rem.linux_url : (t.linux_url || "");
+        const relUrl = (rem && rem.release_url) ? rem.release_url : (t.release_url || "");
+        const winSize = (rem && rem.win_size) ? ` (${(rem.win_size / 1048576).toFixed(1)} MB)` : "";
+        const linSize = (rem && rem.linux_size) ? ` (${(rem.linux_size / 1048576).toFixed(1)} MB)` : "";
+        const winSha = (rem && rem.win_sha256) ? rem.win_sha256 : "";
+        const linSha = (rem && rem.linux_sha256) ? rem.linux_sha256 : "";
         return `
           <div class="offline-tool-card">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px">
@@ -353,16 +387,19 @@ async function renderOfflineTools(root) {
                 <h3 style="margin:0;font-size:16px">${esc(t.name)}</h3>
                 <div class="mono muted" style="font-size:12px;margin-top:2px">${esc(t.id)} · ${esc(TYPE_LABELS[t.device_type] || t.device_type)}</div>
               </div>
-              <span class="badge badge-info mono">${esc(t.version)}</span>
+              <span class="badge ${rem ? "badge-success" : "badge-info"} mono" title="${rem ? `更新于 ${esc(rem.updated_at || "")}` : "内置默认版本"}">${esc(dispVer)}${rem ? " 最新" : ""}</span>
             </div>
             <p style="margin:0;font-size:12.8px;line-height:1.55">${esc(t.summary)}</p>
             <div class="muted" style="font-size:12px"><strong>支持协议/范围：</strong>${esc(t.protocols_desc)}</div>
-            <div class="muted" style="font-size:12px"><strong>单文件名称：</strong><code>${esc(t.win_binary)}</code> / <code>${esc(t.linux_binary)}</code></div>
+            <div class="muted" style="font-size:12px"><strong>单文件名称：</strong><code>${esc(t.win_binary)}</code>${winSize} / <code>${esc(t.linux_binary)}</code>${linSize}</div>
             <div class="toolbar-group">
-              ${t.repo_url ? `<a class="btn btn-sm" href="${esc(t.repo_url)}" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>` : ""}
-              ${t.release_url ? `<a class="btn btn-sm btn-primary" href="${esc(t.release_url)}" target="_blank" rel="noopener noreferrer">Releases 下载</a>` : ""}
+              ${winUrl ? `<a class="btn btn-sm btn-primary" href="${esc(winUrl)}" target="_blank" rel="noopener noreferrer">下载 Windows (.exe)</a>` : ""}
+              ${linuxUrl ? `<a class="btn btn-sm" href="${esc(linuxUrl)}" target="_blank" rel="noopener noreferrer">下载 Linux</a>` : ""}
+              ${relUrl ? `<a class="btn btn-sm btn-ghost" href="${esc(relUrl)}" target="_blank" rel="noopener noreferrer">发布页</a>` : ""}
+              ${t.repo_url ? `<a class="btn btn-sm btn-ghost" href="${esc(t.repo_url)}" target="_blank" rel="noopener noreferrer">源码仓库</a>` : ""}
               <button class="btn btn-sm btn-teal" data-ot-export="${esc(t.id)}" ${cust ? "" : "disabled"}>导出 ${cust ? `「${esc(cust)}」` : ""}devices.json (${cnt} 台)</button>
             </div>
+            ${(winSha || linSha) ? `<div class="muted mono" style="font-size:10.5px;word-break:break-all;line-height:1.45">${winSha ? `Win SHA256: ${esc(winSha.slice(0, 16))}...` : ""}${winSha && linSha ? " · " : ""}${linSha ? `Linux SHA256: ${esc(linSha.slice(0, 16))}...` : ""}</div>` : ""}
             <div>
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
                 <span class="muted" style="font-size:11.8px;font-weight:600">离线使用命令</span>
@@ -375,6 +412,12 @@ async function renderOfflineTools(root) {
       }).join("")}
     </div>
   `;
+
+  const chkBtn = document.getElementById("ot-check-latest");
+  if (chkBtn) chkBtn.onclick = () => refreshOfflineLatest(root, true);
+  if (!_offlineLatestCache) {
+    refreshOfflineLatest(root, false);
+  }
 
   const impZipBtn = document.getElementById("ot-import-zip");
   if (impZipBtn) impZipBtn.onclick = () => openGoResultImportModal();
