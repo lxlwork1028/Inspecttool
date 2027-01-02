@@ -55,7 +55,7 @@ const PERM_LABELS = {
 
 const state = {
   view: "dashboard",
-  version: "0.5.1",
+  version: "0.5.2",
   author: "lxlwork1028",
   copyright: "© 2026 lxlwork1028. All Rights Reserved.",
   brand: { app_title: "InspectTool", app_subtitle: "机房设备巡检平台", has_logo: false, logo_url: "" },
@@ -343,7 +343,7 @@ async function loadBootstrap() {
     api("/api/templates/info"),
     api("/api/tools/redfish-catalog").catch(() => ({ commands: [] })),
   ]);
-  state.version = setData.version || "0.5.1";
+  state.version = setData.version || "0.5.2";
   state.author = setData.author || "lxlwork1028";
   state.copyright = setData.copyright || "© 2026 lxlwork1028. All Rights Reserved.";
   if (setData.brand && typeof applyBrandUI === "function") applyBrandUI(setData.brand);

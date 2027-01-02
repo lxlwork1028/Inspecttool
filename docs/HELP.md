@@ -1,6 +1,6 @@
 # 机房设备巡检工具（InspectTool）使用手册
 
-> 版本：v0.5.1 | 作者：lxlwork1028 | 项目地址：[github.com/lxlwork1028/Inspecttool](https://github.com/lxlwork1028/Inspecttool) | © 2026 lxlwork1028. All Rights Reserved.
+> 版本：v0.5.2 | 作者：lxlwork1028 | 项目地址：[github.com/lxlwork1028/Inspecttool](https://github.com/lxlwork1028/Inspecttool) | © 2026 lxlwork1028. All Rights Reserved.
 
 本手册按左侧菜单与实际巡检业务流程编写，帮助运维工程师快速完成 **客户台账 → 设备导入与验通 → 在线/离线巡检 → 报告排版 → Word 交付 → 归档备份** 的完整闭环。
 

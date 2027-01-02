@@ -1,6 +1,6 @@
 # 机房设备巡检工具（InspectTool）安装与部署手册
 
-> 适用版本：**v0.5.1** | 作者：`lxlwork1028` | 项目地址：[github.com/lxlwork1028/Inspecttool](https://github.com/lxlwork1028/Inspecttool) | © 2026 lxlwork1028. All Rights Reserved.
+> 适用版本：**v0.5.2** | 作者：`lxlwork1028` | 项目地址：[github.com/lxlwork1028/Inspecttool](https://github.com/lxlwork1028/Inspecttool) | © 2026 lxlwork1028. All Rights Reserved.
 
 ---
 
